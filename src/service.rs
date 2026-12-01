@@ -1013,7 +1013,10 @@ mod system {
             // The system may have given a released port to a new helper, which opened its rule
             // before the old one was removed. Such a rule is opened again. A helper that has
             // opened its rule but not yet reported the port is missed: it reports the port
-            // milliseconds later, and that window is neglected.
+            // milliseconds later, and that window is neglected. So is a concurrent request that
+            // ends that helper and removes the rule before it is opened here: the rule then
+            // stays for a port nobody listens on, lets in only this program and is cleared
+            // when the service starts or stops.
             let reused: Vec<u16> = {
                 let helpers = self.helpers.lock().unwrap();
                 ports
