@@ -734,6 +734,10 @@ impl Firewall {
     }
 }
 
+pub(super) fn open_service_firewall(port: u16) {
+    Firewall::Service.open(port);
+}
+
 pub(super) fn close_service_firewall(port: u16) {
     Firewall::Service.close(port);
 }

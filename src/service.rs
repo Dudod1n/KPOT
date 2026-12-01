@@ -757,18 +757,17 @@ mod system {
     }
 
     impl Helper {
-        /// Ends the helper and removes its firewall rule, which a killed helper leaves.
-        fn end(mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            self.forget();
+        /// The relay port the helper reported, or 0 before its firewall rule exists.
+        fn relay(&self) -> u16 {
+            self.relay.load(Ordering::Acquire)
         }
 
-        fn forget(&self) {
-            let port = self.relay.load(Ordering::Acquire);
-            if port != 0 {
-                crate::divert::close_service_firewall(port);
-            }
+        /// Ends the helper and returns its relay port: a killed helper leaves its rule,
+        /// which `Host::forget` removes.
+        fn end(mut self) -> u16 {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.relay()
         }
     }
 
@@ -825,6 +824,7 @@ mod system {
             for (_, helper) in self.helpers.lock().unwrap().drain() {
                 helper.end();
             }
+            // This removes the rules of the ended helpers too.
             crate::divert::clear_service_firewall();
         }
 
@@ -904,13 +904,23 @@ mod system {
 
         /// Starts the helper for the client's configuration unless it already runs for the
         /// same background process; a helper of an earlier background process is replaced.
-        fn assign(&self, client: Client, mut request: Request) -> Result<()> {
+        fn assign(&self, client: Client, request: Request) -> Result<()> {
+            // `netsh` often takes a second or more, so the rules of ended helpers are removed
+            // without the lock: requests of other clients do not wait for it.
+            let mut ended = Vec::new();
+            let assigned = self.place(client, request, &mut ended);
+            self.forget(ended);
+            assigned
+        }
+
+        /// The part of `assign` under the lock; the relay ports of ended helpers go to `ended`.
+        fn place(&self, client: Client, mut request: Request, ended: &mut Vec<u16>) -> Result<()> {
             let mut helpers = self.helpers.lock().unwrap();
             // A helper that ended by itself removed its rule, unless it crashed.
             helpers.retain(|_, helper| {
                 let running = matches!(helper.child.try_wait(), Ok(None));
                 if !running {
-                    helper.forget();
+                    ended.push(helper.relay());
                 }
                 running
             });
@@ -921,8 +931,10 @@ mod system {
             {
                 return Ok(());
             }
+            // The old helper ends before the new one starts: both would capture the same
+            // connections.
             if let Some(helper) = helpers.remove(&key) {
-                helper.end();
+                ended.push(helper.end());
             }
             ensure!(
                 helpers.len() < MAX_HELPERS
@@ -987,6 +999,34 @@ mod system {
                 },
             );
             Ok(())
+        }
+
+        /// Removes the firewall rules of ended helpers; called without the lock.
+        fn forget(&self, mut ports: Vec<u16>) {
+            ports.retain(|&port| port != 0);
+            if ports.is_empty() {
+                return;
+            }
+            for &port in &ports {
+                crate::divert::close_service_firewall(port);
+            }
+            // The system may have given a released port to a new helper, which opened its rule
+            // before the old one was removed. Such a rule is opened again. A helper that has
+            // opened its rule but not yet reported the port is missed: it reports the port
+            // milliseconds later, and that window is neglected. So is a concurrent request that
+            // ends that helper and removes the rule before it is opened here: the rule then
+            // stays for a port nobody listens on, lets in only this program and is cleared
+            // when the service starts or stops.
+            let reused: Vec<u16> = {
+                let helpers = self.helpers.lock().unwrap();
+                ports
+                    .into_iter()
+                    .filter(|&port| helpers.values().any(|helper| helper.relay() == port))
+                    .collect()
+            };
+            for port in reused {
+                crate::divert::open_service_firewall(port);
+            }
         }
     }
 
