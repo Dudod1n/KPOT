@@ -2,19 +2,24 @@
 
 ## Порядок работы
 
-GitHub Flow: ветка от `dev` → коммиты и push → PR в `dev` → ревью и проверки → слияние.
-`main` обновляется только PR `dev → main`, см. [docs/RELEASING.md](docs/RELEASING.md).
+GitHub Flow: ветка от `dev` → коммиты и push → PR в `dev` → ревью и CI → слияние. `main` обновляется только PR `dev → main` при выпуске, см. [docs/RELEASING.md](docs/RELEASING.md).
 
 - Ветка: `<тип>/<кратко-латиницей>`, с задачей — `<тип>/<номер>-<кратко>`, например `fix/42-ipv6-reject`.
-- Коммит и заголовок PR: `<тип>(<область>): <описание>`. Типы: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, `chore`, `release`. Область можно опустить. Описание на русском, со строчной буквы, без точки, о результате.
-- Связанные правки — в одном PR. Описание PR заполняй по шаблону; задачу указывай строкой `Closes #N`.
-- Задаче, созданной через API или MCP, ставь метку типа явно: `bug`, `enhancement` или `documentation`.
-- Перед push изменения кода выполни проверки из [CONTRIBUTING.md](CONTRIBUTING.md#проверки).
-- Ревью идёт по [REVIEW.md](REVIEW.md).
+- Коммит и заголовок PR: `<тип>(<область>): <описание>`. Типы: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, `chore`, `release`. Описание на русском, со строчной буквы, без точки, о результате.
+- Связанные правки — в одном PR, задача — строкой `Closes #N`.
+- Перед push изменения кода выполни [проверки](CONTRIBUTING.md#проверки). Ревью — по [REVIEW.md](REVIEW.md): в Claude Code встроенный `/code-review`, в Codex `/review`.
 
-## Авторство коммитов Git
+## Agent skills
 
-Автора и коммитера задавай переменными окружения только на время вызова `git commit`. Codex — `Codex` и `codex@kpot.invalid`, Claude Code — `Claude` и `noreply@anthropic.com`.
+Скиллы [mattpocock/skills](https://github.com/mattpocock/skills) лежат в `.agents/skills/`, `.claude/skills` — ссылка на этот каталог, версии — в `skills-lock.json`, обновление — `npx skills update -p`. Крупная работа: `/grill-with-docs` → `/to-spec` → `/to-tickets` → `/implement`. Входящие задачи разбирает `/triage`.
+
+- Issue tracker: GitHub Issues этого репозитория, см. `docs/agents/issue-tracker.md`.
+- Triage labels: пять стандартных ролей, см. `docs/agents/triage-labels.md`.
+- Domain docs: single-context, `GLOSSARY.md` и `docs/adr/` в корне, см. `docs/agents/domain.md`.
+
+## Git и GitHub
+
+Автора и коммитера задавай переменными только на время `git commit`: Codex — `Codex` и `codex@kpot.invalid`, Claude Code — `Claude` и `noreply@anthropic.com`. Служебные строки вроде `Co-Authored-By:` в сообщение не добавляй.
 
 ```bash
 GIT_AUTHOR_NAME=<имя> GIT_AUTHOR_EMAIL=<адрес> \
@@ -22,12 +27,8 @@ GIT_AUTHOR_NAME=<имя> GIT_AUTHOR_EMAIL=<адрес> \
   git commit -m "<сообщение>"
 ```
 
-Не добавляй в сообщение коммита служебные строки вроде `Co-Authored-By:` или `Claude-Session:`.
+Код и историю меняй только локальным `git`. Коммиты и ветки на стороне GitHub (`push_files`, `create_or_update_file`, `create_branch`, запись через `gh api`) записываются от владельца токена в обход авторства.
 
-## Git и GitHub
+Без спроса можно создавать и обновлять PR, комментарии и задачи, ставить существующие метки и читать Actions. Остальное — только с согласия пользователя: слияние PR и обновление его ветки, закрытие задачи или PR, запуск и отмена workflow, изменение меток и настроек репозитория.
 
-Код и историю меняй только локальным `git`: ветки, коммиты, `rebase`, `push` в свою ветку. Не создавай коммиты и ветки на стороне GitHub (`push_files`, `create_or_update_file`, `create_branch`, запись через `gh api`): они записываются от владельца токена в обход правил авторства.
-
-С GitHub как с платформой работай через GitHub MCP, а если он недоступен — через `gh`. Без спроса можно создавать и обновлять PR, комментарии и задачи, ставить существующие метки и читать Actions. Любое другое изменяющее действие — только с явного согласия пользователя: слияние PR и обновление его ветки, закрытие задачи или PR, запуск и отмена workflow, изменение меток и настроек репозитория.
-
-Не публикуй ссылки на сессии и задачи агентов (например, `https://claude.ai/code/session_…`) нигде: в коммитах, PR, комментариях, задачах и файлах репозитория.
+Ссылки на сессии агентов (`https://claude.ai/code/session_…` и подобные) нигде не публикуй.
