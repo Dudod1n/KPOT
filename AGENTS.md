@@ -12,6 +12,24 @@ GitHub Flow: ветка от `dev` → коммиты и push → PR в `dev` �
 - Перед push изменения кода выполни проверки из [CONTRIBUTING.md](CONTRIBUTING.md#проверки).
 - Ревью идёт по [REVIEW.md](REVIEW.md).
 
+## Agent skills
+
+Скиллы [mattpocock/skills](https://github.com/mattpocock/skills) лежат в `.agents/skills/`, `.claude/skills` — ссылка на этот каталог. Версии записаны в `skills-lock.json`, обновление — `npx skills update -p`.
+
+Крупная работа идёт так: `/grill-with-docs` → `/to-spec` → `/to-tickets` → `/implement`. Входящие задачи разбирает `/triage`. Ревью выполняет встроенный `/code-review` по [REVIEW.md](REVIEW.md).
+
+### Issue tracker
+
+Задачи в GitHub Issues этого репозитория. См. `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Пять стандартных ролей, метки по умолчанию. См. `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` и `docs/adr/` в корне. См. `docs/agents/domain.md`.
+
 ## Авторство коммитов Git
 
 Автора и коммитера задавай переменными окружения только на время вызова `git commit`. Codex — `Codex` и `codex@kpot.invalid`, Claude Code — `Claude` и `noreply@anthropic.com`.
