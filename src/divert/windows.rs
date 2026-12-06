@@ -699,14 +699,13 @@ enum Firewall {
 }
 
 impl Firewall {
-    fn open(self, port: u16) {
-        let Ok(program) = std::env::current_exe() else {
-            return;
-        };
+    fn open(self, port: u16) -> Result<()> {
         match self {
             Self::Own => {
                 self.close();
-                if let Some(program) = program.to_str().filter(|path| !path.contains('"')) {
+                if let Ok(program) = std::env::current_exe()
+                    && let Some(program) = program.to_str().filter(|path| !path.contains('"'))
+                {
                     netsh(&format!(
                         "advfirewall firewall add rule name={FIREWALL_RULE} dir=in action=allow \
                          protocol=TCP localport={port} program=\"{program}\""
@@ -718,13 +717,17 @@ impl Firewall {
                 let script = format!(
                     "New-NetFirewallRule -Name '{name}' -DisplayName '{SERVICE_FIREWALL_RULE}' \
                      -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} \
-                     -Program $env:KROT_FIREWALL_PROGRAM"
+                     -Program $env:KROT_FIREWALL_PROGRAM -ErrorAction Stop"
                 );
-                let _ = firewall_command(&script)
-                    .env("KROT_FIREWALL_PROGRAM", program)
-                    .status();
+                let error = "Не удалось открыть порт помощника в брандмауэре Windows.";
+                let status = firewall_command(&script)
+                    .env("KROT_FIREWALL_PROGRAM", std::env::current_exe()?)
+                    .status()
+                    .context(error)?;
+                ensure!(status.success(), error);
             }
         }
+        Ok(())
     }
 
     fn close(self) {
@@ -742,6 +745,11 @@ fn firewall_command(script: &str) -> std::process::Command {
     let shell = crate::service::system_program(r"WindowsPowerShell\v1.0\powershell.exe");
     let mut command = std::process::Command::new(shell);
     command
+        // The system module remains available with a customized inherited PSModulePath.
+        .env(
+            "PSModulePath",
+            crate::service::system_program(r"WindowsPowerShell\v1.0\Modules"),
+        )
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
@@ -912,7 +920,7 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
             .context("Не удалось открыть порт для перехваченных соединений.")?;
         let port = relay.local_addr()?.port();
         let device = Arc::new(open(&api)?);
-        firewall.open(port);
+        firewall.open(port)?;
         let (inbound_send, inbound) = tokio::sync::mpsc::channel(INBOUND_QUEUE);
         let attach = client.clone();
         tokio::spawn(shared.link.clone().run(

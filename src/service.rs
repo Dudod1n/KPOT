@@ -149,6 +149,7 @@ mod system {
         sync::{
             Arc, Condvar, Mutex, OnceLock,
             atomic::{AtomicPtr, AtomicUsize, Ordering},
+            mpsc::{SyncSender, TrySendError, sync_channel},
         },
         time::{Duration, Instant},
     };
@@ -771,6 +772,7 @@ mod system {
         directory: PathBuf,
         job: Owned,
         helpers: Mutex<HashMap<(u32, String, String), Helper>>,
+        cleanup: SyncSender<Vec<[u8; 16]>>,
         clients: AtomicUsize,
     }
 
@@ -800,11 +802,20 @@ mod system {
             };
             // Helpers of a service that ended abruptly may have left their rules.
             crate::divert::clear_service_firewall();
+            let (cleanup, expired) = sync_channel::<Vec<[u8; 16]>>(MAX_HELPERS);
+            std::thread::Builder::new()
+                .name("firewall".into())
+                .spawn(move || {
+                    while let Ok(ids) = expired.recv() {
+                        crate::divert::close_service_firewall(&ids);
+                    }
+                })?;
             let host = Arc::new(Self {
                 program,
                 directory,
                 job,
                 helpers: Mutex::new(HashMap::new()),
+                cleanup,
                 clients: AtomicUsize::new(0),
             });
             let listener = host.clone();
@@ -880,9 +891,14 @@ mod system {
                     pipe.drain(deadline);
                 }
             }
-            // Firewall changes may be slow. The reply is already sent, and the helpers
-            // table is unlocked. Every ended helper owns a distinct firewall rule.
-            crate::divert::close_service_firewall(&ended);
+            // Slow firewall operations normally occupy the cleanup worker, not a client slot.
+            // Under overload, finish the batch on this thread after replying so no rule is lost.
+            if !ended.is_empty()
+                && let Err(TrySendError::Full(ids) | TrySendError::Disconnected(ids)) =
+                    self.cleanup.try_send(ended)
+            {
+                crate::divert::close_service_firewall(&ids);
+            }
         }
 
         fn answer(&self, pipe: &Pipe, deadline: Instant, ended: &mut Vec<[u8; 16]>) -> Result<()> {
