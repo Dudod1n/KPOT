@@ -175,3 +175,43 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FaultProxyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_blackhole_is_per_connection_and_restore_does_not_close_it(self):
+        async def echo(reader, writer):
+            try:
+                while data := await reader.read(1024):
+                    writer.write(data)
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(echo, '127.0.0.1', 0)
+        async with server, ssh_support.FaultProxy(server.sockets[0].getsockname()[1]) as proxy:
+            first_reader, first_writer = await asyncio.open_connection('127.0.0.1', proxy.get_port())
+            second_reader, second_writer = await asyncio.open_connection('127.0.0.1', proxy.get_port())
+            try:
+                async def exchange(reader, writer, message):
+                    writer.write(message)
+                    await writer.drain()
+                    return await asyncio.wait_for(reader.readexactly(len(message)), 2)
+
+                self.assertEqual(await exchange(first_reader, first_writer, b'first'), b'first')
+                self.assertEqual(await exchange(second_reader, second_writer, b'second'), b'second')
+                first, second = proxy.connections
+                first.blackhole()
+                first_writer.write(b'holding')
+                await first_writer.drain()
+                with self.assertRaises(TimeoutError):
+                    await asyncio.wait_for(first_reader.read(1), .05)
+                self.assertEqual(await exchange(second_reader, second_writer, b'working'), b'working')
+                self.assertEqual((first.sent, second.sent), (5, 13))
+                first.restore()
+                self.assertEqual(await asyncio.wait_for(first_reader.readexactly(7), 2), b'holding')
+                self.assertEqual((first.sent, first.received), (12, 12))
+            finally:
+                for writer in (first_writer, second_writer):
+                    writer.close()
+                    await writer.wait_closed()
