@@ -215,3 +215,29 @@ class FaultProxyTests(unittest.IsolatedAsyncioTestCase):
                 for writer in (first_writer, second_writer):
                     writer.close()
                     await writer.wait_closed()
+
+    async def test_close_releases_an_open_connection(self):
+        async def hold(reader, writer):
+            try:
+                writer.write(b'ready')
+                await writer.drain()
+                await reader.read()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(hold, '127.0.0.1', 0)
+        writer = None
+        try:
+            async with asyncio.timeout(2):
+                async with ssh_support.FaultProxy(server.sockets[0].getsockname()[1]) as proxy:
+                    reader, writer = await asyncio.open_connection('127.0.0.1', proxy.get_port())
+                    self.assertEqual(await reader.readexactly(5), b'ready')
+                    proxy.connections[0].blackhole()
+                self.assertEqual(await reader.read(1), b'')
+        finally:
+            if writer is not None:
+                writer.close()
+                await writer.wait_closed()
+            server.close()
+            await server.wait_closed()

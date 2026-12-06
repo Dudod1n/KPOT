@@ -323,11 +323,13 @@ class FaultProxy:
     async def __aexit__(self, *exc):
         self._closing = True
         self._server.close()
-        await self._server.wait_closed()
+        # wait_closed() also waits for accepted connections. Stop the pumps and close
+        # their streams first, including connections with deliberately blocked traffic.
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self._server.wait_closed()
 
     def get_port(self):
         return self._server.sockets[0].getsockname()[1]
@@ -354,7 +356,10 @@ class FaultProxy:
         finally:
             for writer in (client, server):
                 if writer is not None:
-                    writer.close()
+                    if self._closing:
+                        writer.transport.abort()
+                    else:
+                        writer.close()
             for writer in (client, server):
                 if writer is not None:
                     with contextlib.suppress(OSError):
