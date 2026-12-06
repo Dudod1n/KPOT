@@ -62,6 +62,42 @@ def msiexec(log, *arguments):
         raise AssertionError(f'msiexec {" ".join(arguments)} exited with {result.returncode}')
 
 
+def check_upgrade_sequence(package):
+    rows = powershell(
+        '$installer = New-Object -ComObject WindowsInstaller.Installer; '
+        '$db = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", '
+        '$null, $installer, @($env:KROT_PACKAGE, 0)); '
+        '$view = $db.OpenView("SELECT * FROM InstallExecuteSequence"); '
+        '$view.Execute(); '
+        '$actions = @(while ($record = $view.Fetch()) { '
+        '[pscustomobject]@{ action = $record.GetType().InvokeMember("StringData", "GetProperty", '
+        '$null, $record, @(1)); sequence = $record.GetType().InvokeMember("IntegerData", '
+        '"GetProperty", $null, $record, @(3)) } }); '
+        'ConvertTo-Json -InputObject $actions -Compress', package=package)
+    sequences = {row['action']: row['sequence'] for row in rows}
+    actions = ['InstallInitialize', 'StopInstalledFolder', 'InstallExecute', 'RemoveExistingProducts',
+               'RemoveFiles', 'InstallFiles']
+    ordered = [sequences[action] for action in actions]
+    assert all(0 < first < second for first, second in zip(ordered, ordered[1:])), dict(zip(actions, ordered))
+
+
+def check_no_reboot(log):
+    import winreg
+
+    text = log.read_text(encoding='utf-16', errors='replace')
+    assert 'ReplacedInUseFiles = 1' not in text, 'a file waits for a reboot'
+
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SYSTEM\CurrentControlSet\Control\Session Manager') as key:
+        try:
+            pending, _ = winreg.QueryValueEx(key, 'PendingFileRenameOperations')
+        except FileNotFoundError:
+            return
+    directory = str(INSTALL).casefold()
+    remaining = [path for path in pending if directory + '\\' in path.casefold()
+                 or path.casefold().endswith(directory)]
+    assert not remaining, f'files in {INSTALL} wait for a reboot: {remaining}'
+
+
 def acl(path):
     return powershell(
         '$acl = Get-Acl -LiteralPath $env:KROT_PATH; '
@@ -197,6 +233,7 @@ def main():
     args = parser.parse_args()
     if sys.platform != 'win32':
         raise SystemExit('Windows only')
+    check_upgrade_sequence(args.upgrade.resolve())
     work = Path(tempfile.mkdtemp(prefix='krot-installer-'))
     config = work / 'config.json'
     rule = {'id': 'curl', 'name': 'curl', 'path': r'C:\Windows\System32\curl.exe',
@@ -226,9 +263,7 @@ def main():
         if portable.poll() is None:
             portable.kill()
     assert sha256(INSTALL / 'krot.exe') != sha256(stale), 'the portable krot.exe stayed in place'
-    log = (work / 'install.log').read_text(encoding='utf-16', errors='replace')
-    # Windows Installer records a file that only a reboot replaces this way.
-    assert 'ReplacedInUseFiles = 1' not in log, 'a file waits for a reboot'
+    check_no_reboot(work / 'install.log')
     assert sorted(path.name for path in INSTALL.iterdir()) == sorted(FILES), list(INSTALL.iterdir())
     check_installed(args.version)
     check_interception(config)
@@ -238,8 +273,21 @@ def main():
     create_task(foreign_task, r'C:\Portable\KROT\krot.exe')
     check_stopped(config)
 
-    step('upgrade')
-    msiexec(work / 'upgrade.log', '/i', str(args.upgrade.resolve()))
+    step('upgrade with installed КРОТ running')
+    background = subprocess.Popen([installed, '--config', str(config), 'serve'],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait(lambda: attached(config), 'old КРОТ is running with interception')
+        assert background.poll() is None, 'the old КРОТ exited before upgrading'
+        log = work / 'upgrade.log'
+        # Exercise the package's own process stop, without help from Restart Manager.
+        msiexec(log, '/i', str(args.upgrade.resolve()), 'MSIRESTARTMANAGERCONTROL=Disable')
+        assert background.poll() is not None, 'the old КРОТ still runs after upgrading'
+        check_no_reboot(log)
+    finally:
+        if background.poll() is None:
+            background.kill()
+            background.wait()
     check_installed(args.upgrade_version)
     assert run_values() and task_exists(own_task), 'the upgrade removed autostart'
     check_interception(config)
