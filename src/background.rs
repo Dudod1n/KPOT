@@ -1194,6 +1194,7 @@ pub async fn serve(store: Store) -> Result<()> {
         LINK_JOURNAL_INTERVAL
     };
     let mut link_journal = link_journal_timer(link_journal_interval);
+    let mut journal_write = None::<tokio::task::JoinHandle<()>>;
     let mut backoff = crate::ssh::AcceptBackoff::default();
     let mut divert_retry = DivertRetry::new(Instant::now());
     loop {
@@ -1208,7 +1209,16 @@ pub async fn serve(store: Store) -> Result<()> {
             _ = tokio::signal::ctrl_c() => { service.shutdown.cancel(); break; },
             _ = terminated => { service.shutdown.cancel(); break; },
             Some(_) = handlers.join_next(), if !handlers.is_empty() => {},
-            _ = link_journal.tick() => manager.journal_link_samples().await,
+            _ = link_journal.tick() => {
+                // A slow journal must not delay accepts or queue another batch of writes.
+                if journal_write.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+                    let manager = manager.clone();
+                    let runtime = tokio::runtime::Handle::current();
+                    journal_write = Some(tokio::task::spawn_blocking(move || {
+                        runtime.block_on(manager.journal_link_samples());
+                    }));
+                }
+            },
             Some(action) = tray_actions.recv() => match action {
                 crate::tray::Action::Open => {
                     if crate::app::open_desktop(&store).await.is_err() {
