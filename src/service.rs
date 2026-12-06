@@ -80,6 +80,8 @@ pub(crate) struct Assignment {
     pub session: u32,
     /// …that run as this user (a SID such as `S-1-5-21-…`).
     pub user: String,
+    /// The firewall rule belongs to this helper, even if a later one reuses its port.
+    pub firewall_id: [u8; 16],
 }
 
 /// A path as Windows compares it: without the `\\?\` prefix, a trailing separator and case.
@@ -146,7 +148,7 @@ mod system {
         process::{Child, Command, Stdio},
         sync::{
             Arc, Condvar, Mutex, OnceLock,
-            atomic::{AtomicPtr, AtomicU16, AtomicUsize, Ordering},
+            atomic::{AtomicPtr, AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -752,22 +754,14 @@ mod system {
         port: u16,
         token: Zeroizing<String>,
         child: Child,
-        /// The helper's relay port, which it reports once its firewall rule exists.
-        relay: Arc<AtomicU16>,
+        firewall_id: [u8; 16],
     }
 
     impl Helper {
-        /// The relay port the helper reported, or 0 before its firewall rule exists.
-        fn relay(&self) -> u16 {
-            self.relay.load(Ordering::Acquire)
-        }
-
-        /// Ends the helper and returns its relay port: a killed helper leaves its rule,
-        /// which `Host::forget` removes.
-        fn end(mut self) -> u16 {
+        fn end(mut self) -> [u8; 16] {
             let _ = self.child.kill();
             let _ = self.child.wait();
-            self.relay()
+            self.firewall_id
         }
     }
 
@@ -868,7 +862,8 @@ mod system {
 
         fn serve(&self, pipe: &Pipe) {
             let deadline = Instant::now() + CLIENT_TIME;
-            let reply = match self.answer(pipe, deadline) {
+            let mut ended = Vec::new();
+            let reply = match self.answer(pipe, deadline, &mut ended) {
                 Ok(()) => Reply {
                     ok: true,
                     error: String::new(),
@@ -879,16 +874,18 @@ mod system {
                     error: error.to_string().chars().take(400).collect(),
                 },
             };
-            let Ok(mut line) = serde_json::to_vec(&reply) else {
-                return;
-            };
-            line.push(b'\n');
-            if pipe.write_all(&line, deadline).is_ok() {
-                pipe.drain(deadline);
+            if let Ok(mut line) = serde_json::to_vec(&reply) {
+                line.push(b'\n');
+                if pipe.write_all(&line, deadline).is_ok() {
+                    pipe.drain(deadline);
+                }
             }
+            // Firewall changes may be slow. The reply is already sent, and the helpers
+            // table is unlocked. Every ended helper owns a distinct firewall rule.
+            crate::divert::close_service_firewall(&ended);
         }
 
-        fn answer(&self, pipe: &Pipe, deadline: Instant) -> Result<()> {
+        fn answer(&self, pipe: &Pipe, deadline: Instant, ended: &mut Vec<[u8; 16]>) -> Result<()> {
             // Impersonation needs the client's data read first.
             let line = pipe.read_line(deadline)?;
             let client = pipe.client()?;
@@ -899,28 +896,23 @@ mod system {
             let request: Request =
                 serde_json::from_slice(&line).context("Некорректный запрос к службе перехвата.")?;
             request.validate()?;
-            self.assign(client, request)
+            self.assign(client, request, ended)
         }
 
         /// Starts the helper for the client's configuration unless it already runs for the
         /// same background process; a helper of an earlier background process is replaced.
-        fn assign(&self, client: Client, request: Request) -> Result<()> {
-            // `netsh` often takes a second or more, so the rules of ended helpers are removed
-            // without the lock: requests of other clients do not wait for it.
-            let mut ended = Vec::new();
-            let assigned = self.place(client, request, &mut ended);
-            self.forget(ended);
-            assigned
-        }
-
-        /// The part of `assign` under the lock; the relay ports of ended helpers go to `ended`.
-        fn place(&self, client: Client, mut request: Request, ended: &mut Vec<u16>) -> Result<()> {
+        fn assign(
+            &self,
+            client: Client,
+            mut request: Request,
+            ended: &mut Vec<[u8; 16]>,
+        ) -> Result<()> {
             let mut helpers = self.helpers.lock().unwrap();
             // A helper that ended by itself removed its rule, unless it crashed.
             helpers.retain(|_, helper| {
                 let running = matches!(helper.child.try_wait(), Ok(None));
                 if !running {
-                    ended.push(helper.relay());
+                    ended.push(helper.firewall_id);
                 }
                 running
             });
@@ -946,11 +938,13 @@ mod system {
                 "Служба перехвата уже обслуживает слишком много конфигураций."
             );
             let token = Zeroizing::new(std::mem::take(&mut request.token));
+            let firewall_id = *uuid::Uuid::new_v4().as_bytes();
             let mut assignment = Assignment {
                 port: request.port,
                 token: token.as_str().to_owned(),
                 session: client.session,
                 user: client.user,
+                firewall_id,
             };
             let encoded = serde_json::to_vec(&assignment);
             assignment.token.zeroize();
@@ -959,7 +953,7 @@ mod system {
             let mut child = Command::new(&self.program)
                 .arg("divert-service")
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
@@ -977,56 +971,16 @@ mod system {
                 let _ = child.wait();
                 bail!("Служба не запустила помощник перехвата.");
             }
-            let relay = Arc::new(AtomicU16::new(0));
-            if let Some(output) = child.stdout.take() {
-                let relay = relay.clone();
-                // Only a port number is read; the helper writes nothing else there.
-                let _ = std::thread::Builder::new().spawn(move || {
-                    let mut line = String::new();
-                    let _ = std::io::BufReader::new(output.take(16)).read_line(&mut line);
-                    if let Ok(port) = line.trim().parse::<u16>() {
-                        relay.store(port, Ordering::Release);
-                    }
-                });
-            }
             helpers.insert(
                 key,
                 Helper {
                     port: request.port,
                     token,
                     child,
-                    relay,
+                    firewall_id,
                 },
             );
             Ok(())
-        }
-
-        /// Removes the firewall rules of ended helpers; called without the lock.
-        fn forget(&self, mut ports: Vec<u16>) {
-            ports.retain(|&port| port != 0);
-            if ports.is_empty() {
-                return;
-            }
-            for &port in &ports {
-                crate::divert::close_service_firewall(port);
-            }
-            // The system may have given a released port to a new helper, which opened its rule
-            // before the old one was removed. Such a rule is opened again. A helper that has
-            // opened its rule but not yet reported the port is missed: it reports the port
-            // milliseconds later, and that window is neglected. So is a concurrent request that
-            // ends that helper and removes the rule before it is opened here: the rule then
-            // stays for a port nobody listens on, lets in only this program and is cleared
-            // when the service starts or stops.
-            let reused: Vec<u16> = {
-                let helpers = self.helpers.lock().unwrap();
-                ports
-                    .into_iter()
-                    .filter(|&port| helpers.values().any(|helper| helper.relay() == port))
-                    .collect()
-            };
-            for port in reused {
-                crate::divert::open_service_firewall(port);
-            }
         }
     }
 

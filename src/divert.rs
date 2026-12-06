@@ -712,17 +712,10 @@ pub(crate) fn clear_service_firewall() {
     windows::clear_service_firewall();
 }
 
-/// Opens the firewall rule for a helper of the service again, as the helper itself opens it;
-/// the service and its helpers run the same program.
+/// Removes firewall rules belonging to the helpers that the service ended.
 #[cfg(windows)]
-pub(crate) fn open_service_firewall(port: u16) {
-    windows::open_service_firewall(port);
-}
-
-/// Removes the firewall rule of one helper of the service, which the service ended.
-#[cfg(windows)]
-pub(crate) fn close_service_firewall(port: u16) {
-    windows::close_service_firewall(port);
+pub(crate) fn close_service_firewall(ids: &[[u8; 16]]) {
+    windows::close_service_firewall(ids);
 }
 
 #[cfg(test)]

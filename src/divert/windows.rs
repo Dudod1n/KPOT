@@ -60,7 +60,7 @@ use krot_udp_proto::metrics::DropReason;
 /// `fragment` they would leave unseen, around the verdict of their first fragment.
 const FILTER: &[u8] = b"outbound and !loopback and !impostor and (tcp or udp or fragment)\0";
 const FIREWALL_RULE: &str = "KROT-app-relay";
-/// Rules of the helpers that the service starts, one per relay port: several run at once.
+/// The shared display name of the service's independently managed helper rules.
 const SERVICE_FIREWALL_RULE: &str = "KROT-service-relay";
 const OUTBOUND: u32 = 1 << 17;
 const AF_INET: u32 = 2;
@@ -694,58 +694,83 @@ fn netsh(arguments: &str) {
 enum Firewall {
     /// The helper of one copy: one rule, replaced at every start.
     Own,
-    /// A helper of the service: a rule for its own port, next to those of other helpers.
-    Service,
+    /// A rule with a distinct identity for each helper started by the service.
+    Service([u8; 16]),
 }
 
 impl Firewall {
     fn open(self, port: u16) {
-        let name = match self {
-            Firewall::Own => {
-                netsh(&format!(
-                    "advfirewall firewall delete rule name={FIREWALL_RULE}"
-                ));
-                FIREWALL_RULE
-            }
-            Firewall::Service => {
-                self.close(port);
-                SERVICE_FIREWALL_RULE
-            }
+        let Ok(program) = std::env::current_exe() else {
+            return;
         };
-        if let Ok(program) = std::env::current_exe()
-            && let Some(program) = program.to_str().filter(|path| !path.contains('"'))
-        {
-            netsh(&format!(
-                "advfirewall firewall add rule name={name} dir=in action=allow \
-                 protocol=TCP localport={port} program=\"{program}\""
-            ));
+        match self {
+            Self::Own => {
+                self.close();
+                if let Some(program) = program.to_str().filter(|path| !path.contains('"')) {
+                    netsh(&format!(
+                        "advfirewall firewall add rule name={FIREWALL_RULE} dir=in action=allow \
+                         protocol=TCP localport={port} program=\"{program}\""
+                    ));
+                }
+            }
+            Self::Service(id) => {
+                let name = service_firewall_name(id);
+                let script = format!(
+                    "New-NetFirewallRule -Name '{name}' -DisplayName '{SERVICE_FIREWALL_RULE}' \
+                     -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} \
+                     -Program $env:KROT_FIREWALL_PROGRAM"
+                );
+                let _ = firewall_command(&script)
+                    .env("KROT_FIREWALL_PROGRAM", program)
+                    .status();
+            }
         }
     }
 
-    fn close(self, port: u16) {
+    fn close(self) {
         match self {
-            Firewall::Own => netsh(&format!(
+            Self::Own => netsh(&format!(
                 "advfirewall firewall delete rule name={FIREWALL_RULE}"
             )),
-            Firewall::Service => netsh(&format!(
-                "advfirewall firewall delete rule name={SERVICE_FIREWALL_RULE} protocol=tcp localport={port}"
-            )),
+            Self::Service(id) => close_service_firewall(&[id]),
         }
     }
 }
 
-pub(super) fn open_service_firewall(port: u16) {
-    Firewall::Service.open(port);
+/// NetSecurity exposes both the stable name (used for deletion) and the shared display name.
+fn firewall_command(script: &str) -> std::process::Command {
+    let shell = crate::service::system_program(r"WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = std::process::Command::new(shell);
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
 }
 
-pub(super) fn close_service_firewall(port: u16) {
-    Firewall::Service.close(port);
+fn service_firewall_name(id: [u8; 16]) -> String {
+    format!("{SERVICE_FIREWALL_RULE}-{}", uuid::Uuid::from_bytes(id))
+}
+
+pub(super) fn close_service_firewall(ids: &[[u8; 16]]) {
+    if ids.is_empty() {
+        return;
+    }
+    let names = ids
+        .iter()
+        .map(|&id| format!("'{}'", service_firewall_name(id)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = firewall_command(&format!("Remove-NetFirewallRule -Name {names}")).status();
 }
 
 pub(super) fn clear_service_firewall() {
-    netsh(&format!(
-        "advfirewall firewall delete rule name={SERVICE_FIREWALL_RULE}"
-    ));
+    let _ = firewall_command(&format!(
+        "Remove-NetFirewallRule -DisplayName '{SERVICE_FIREWALL_RULE}'"
+    ))
+    .status();
 }
 
 /// Whose processes the helper captures and how it opens the firewall.
@@ -881,7 +906,7 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
         logs: Mutex::new(Vec::new()),
         ipv6: Mutex::new(super::Ipv6Health::default()),
     });
-    let mut start = || -> Result<u16> {
+    let mut start = || -> Result<()> {
         let api = load()?;
         let relay = listener("0.0.0.0:0")
             .context("Не удалось открыть порт для перехваченных соединений.")?;
@@ -908,28 +933,17 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
         std::thread::Builder::new()
             .name("divert".into())
             .spawn(move || packets(api, device, port, shared, scope))?;
-        Ok(port)
+        Ok(())
     };
-    let port = match start() {
-        Ok(port) => {
-            // The service removes the rule of this port if it has to end the helper.
-            if matches!(firewall, Firewall::Service) {
-                use std::io::Write;
-                let mut output = std::io::stdout();
-                let _ = writeln!(output, "{port}").and_then(|()| output.flush());
-            }
-            port
-        }
-        Err(error) => {
-            let report = DivertReport {
-                version: env!("CARGO_PKG_VERSION").into(),
-                error: error.to_string(),
-                ..Default::default()
-            };
-            let _ = client.request("divert_sync", json!(report)).await;
-            return Err(error);
-        }
-    };
+    if let Err(error) = start() {
+        let report = DivertReport {
+            version: env!("CARGO_PKG_VERSION").into(),
+            error: error.to_string(),
+            ..Default::default()
+        };
+        let _ = client.request("divert_sync", json!(report)).await;
+        return Err(error);
+    }
     let mut failures = 0;
     let mut pending: Vec<(String, String)> = Vec::new();
     let mut events: Vec<String> = Vec::new();
@@ -999,7 +1013,7 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
         }
         tokio::time::sleep(SYNC_TIME).await;
     }
-    firewall.close(port);
+    firewall.close();
     Ok(())
 }
 
@@ -1045,7 +1059,7 @@ pub(super) fn run_assigned(assignment: crate::service::Assignment) -> Result<()>
     let scope = Scope {
         session: Some(assignment.session),
         user: Some(assignment.user),
-        firewall: Firewall::Service,
+        firewall: Firewall::Service(assignment.firewall_id),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
