@@ -103,10 +103,11 @@ class RustIntegration(unittest.IsolatedAsyncioTestCase):
         out, err = await asyncio.wait_for(proc.communicate(), 20)
         return proc.returncode, out.decode('utf-8'), err.decode('utf-8')
 
-    async def start(self, config):
+    async def start(self, config, *, env=None):
         self.store.save(config)
         self.process = await asyncio.create_subprocess_exec(
             str(BINARY), '--config', str(self.store.path), 'serve',
+            env=env,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
         async with asyncio.timeout(15):
             while True:
@@ -754,6 +755,47 @@ class RustIntegration(unittest.IsolatedAsyncioTestCase):
         code, out, err = await self.cli('diagnostics')
         self.assertEqual(code, 0, err)
         self.assertIn(f'{self.store.path}.log', out)
+
+    async def test_journal_samples_only_running_tunnels_without_logging_secrets(self):
+        password = 'only-in-memory-journal-password'
+        server = await self.server(password=password)
+        running = self.tunnel(server)
+        running.name = 'private-tunnel-name'
+        running.server.auth = 'password'
+        idle = self.tunnel(server)
+        idle.name = 'idle'
+        await self.start(Config(tunnels=[running, idle]),
+                         env={**os.environ, 'KROT_TEST_LINK_JOURNAL': '1'})
+        await self.request('start', running.id)
+        await self.wait(running, credentials={server.get_port(): password})
+        await self.exchange(running.port)
+
+        marker = 'link_sample '
+        async with asyncio.timeout(10):
+            while True:
+                # Only the message after the journal timestamp and level can be a sample.
+                messages = [line.split(maxsplit=4)[-1] for line in self.journal.splitlines() if line]
+                samples = [message for message in messages if message.startswith(marker)]
+                rows = [json.loads(message[len(marker):]) for message in samples]
+                if len(rows) >= 2 and any(row['metrics']['ping_sent'] for row in rows):
+                    break
+                await asyncio.sleep(.1)
+
+        self.assertEqual({row['tunnel_id'] for row in rows}, {running.id})
+        self.assertNotIn(running.name, '\n'.join(samples))
+        self.assertNotIn(running.server.host, '\n'.join(samples))
+        metrics = [row['metrics'] for row in rows]
+        self.assertTrue(any(sample['rx_bps'] > 0 for sample in metrics))
+        self.assertTrue(any(sample['tx_bps'] > 0 for sample in metrics))
+        for sample in metrics:
+            self.assertEqual(set(sample), {'interval_ms', 'p50_us', 'p95_us', 'ping_sent',
+                                           'ping_lost', 'rx_bps', 'tx_bps', 'stalls',
+                                           'reconnects', 'uptime_s'})
+            self.assertGreater(sample['interval_ms'], 0)
+            self.assertEqual((sample['ping_lost'], sample['stalls'], sample['reconnects']), (0, 0, 0))
+            if sample['ping_sent']:
+                self.assertLessEqual(sample['p50_us'], sample['p95_us'])
+        self.assert_journal_has_no(password)
 
     async def test_deferred_password_does_not_block_other_tunnel(self):
         protected = await self.server(password='only-in-memory')

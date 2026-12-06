@@ -36,6 +36,7 @@ use crate::{
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const LINK_JOURNAL_INTERVAL: Duration = Duration::from_secs(60);
 const CONFIG_CHANGED: &str = "Конфигурация изменилась. Обновите состояние и повторите сохранение.";
 
 #[derive(Debug)]
@@ -1120,6 +1121,12 @@ impl Service {
     }
 }
 
+fn link_journal_timer(interval: Duration) -> tokio::time::Interval {
+    let mut timer = tokio::time::interval_at(Instant::now() + interval, interval);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    timer
+}
+
 pub async fn serve(store: Store) -> Result<()> {
     let guard = crate::update::startup_guard().await?;
     let _lease: File = store.lock()?;
@@ -1180,6 +1187,13 @@ pub async fn serve(store: Store) -> Result<()> {
     let mut handlers = JoinSet::new();
     let (tray, mut tray_actions) = crate::tray::Tray::start(service.shutdown.child_token());
     let mut tray_poll = tokio::time::interval(Duration::from_secs(1));
+    // Integration tests exercise the normal recording path without waiting a minute.
+    let link_journal_interval = if std::env::var("KROT_TEST_LINK_JOURNAL").as_deref() == Ok("1") {
+        Duration::from_secs(1)
+    } else {
+        LINK_JOURNAL_INTERVAL
+    };
+    let mut link_journal = link_journal_timer(link_journal_interval);
     let mut backoff = crate::ssh::AcceptBackoff::default();
     let mut divert_retry = DivertRetry::new(Instant::now());
     loop {
@@ -1194,6 +1208,7 @@ pub async fn serve(store: Store) -> Result<()> {
             _ = tokio::signal::ctrl_c() => { service.shutdown.cancel(); break; },
             _ = terminated => { service.shutdown.cancel(); break; },
             Some(_) = handlers.join_next(), if !handlers.is_empty() => {},
+            _ = link_journal.tick() => manager.journal_link_samples().await,
             Some(action) = tray_actions.recv() => match action {
                 crate::tray::Action::Open => {
                     if crate::app::open_desktop(&store).await.is_err() {
@@ -1268,6 +1283,14 @@ pub async fn serve(store: Store) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn link_journal_waits_one_minute_between_samples() {
+        let start = Instant::now();
+        let mut timer = link_journal_timer(LINK_JOURNAL_INTERVAL);
+        assert_eq!(timer.tick().await - start, Duration::from_secs(60));
+        assert_eq!(timer.tick().await - start, Duration::from_secs(120));
+    }
 
     #[test]
     fn helper_starts_back_off_until_it_attaches_and_report_silent_failures() {
