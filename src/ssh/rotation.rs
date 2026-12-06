@@ -114,7 +114,8 @@ impl Monitor {
             && (sample.consecutive_losses >= 2
                 || (sample.recent_pings >= 10
                     && sample.recent_losses.saturating_mul(10) > sample.recent_pings));
-        let abnormal = if !busy && sample.silence >= SILENCE {
+        // Writes accepted into the local SSH send buffer are not a reply from the peer.
+        let abnormal = if sample.silence >= SILENCE {
             Some(Reason::Silence)
         } else if slow {
             Some(Reason::Delay)
@@ -274,6 +275,23 @@ mod tests {
             Health::Bad(Reason::Silence)
         );
         assert_eq!(monitor.replacement_reason(), Some(Reason::Silence));
+    }
+
+    #[test]
+    fn buffered_writes_do_not_hide_an_unresponsive_peer() {
+        let now = Instant::now();
+        let mut monitor = Monitor::default();
+        assert_eq!(
+            monitor.observe(
+                now,
+                Observation {
+                    silence: SILENCE,
+                    tx_bps: 8_000_000,
+                    ..Observation::default()
+                }
+            ),
+            Health::Bad(Reason::Silence)
+        );
     }
 
     #[test]
