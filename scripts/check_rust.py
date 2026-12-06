@@ -5,6 +5,7 @@ KROT_RUST_BIN can select an independently built executable.
 """
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 
 import asyncssh
-from ssh_support import (Client, Config, Endpoint, Frames, SSHFixtures, Store, attach_udp, endpoint_path,
+from ssh_support import (Client, Config, Endpoint, FaultProxy, Frames, SSHFixtures, Store, attach_udp, endpoint_path,
                          kill_group)
 
 
@@ -866,6 +868,165 @@ class RustIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.load().tunnels[0].enabled)
         await self.assert_closed(tunnel.port)
 
+    async def wait_for_replacement(self, tunnel, timeout=18):
+        async with asyncio.timeout(timeout):
+            while True:
+                snapshot = await self.request('snapshot')
+                self.assertFalse(snapshot['prompts'])
+                status = snapshot['runtimes'][tunnel.id]
+                self.assertEqual(status['state'], 'running')
+                if any('SSH-сессия заменена' in line for line in status['logs']):
+                    self.assertIn('После: RTT', '\n'.join(status['logs']))
+                    self.assertIn('SSH-сессия заменена', self.journal)
+                    return status
+                await asyncio.sleep(.05)
+
+    async def test_rotation_keeps_local_port_and_drains_existing_tcp_stream(self):
+        server = await self.server()
+        async with FaultProxy(server.get_port()) as proxy:
+            tunnel = self.tunnel(proxy)
+            await self.start(Config(tunnels=[tunnel]))
+            await self.request('start', tunnel.id)
+            first = await self.wait(tunnel)
+            reader, writer = await asyncio.open_connection('127.0.0.1', tunnel.port)
+            before, after = os.urandom(65536), os.urandom(65536)
+            try:
+                writer.write(before)
+                await writer.drain()
+                prefix = await asyncio.wait_for(reader.readexactly(len(before)), 3)
+                original = proxy.connections[0]
+                started = time.monotonic()
+                original.blackhole()
+                status = await self.wait_for_replacement(tunnel)
+                self.assertLessEqual(time.monotonic() - started, 18)
+                self.assertEqual(first['port'], status['port'])
+                self.assertEqual(len(proxy.connections), 2)
+                await self.exchange(tunnel.port)
+                original.restore()
+                writer.write(after)
+                await writer.drain()
+                suffix = await asyncio.wait_for(reader.readexactly(len(after)), 3)
+                self.assertEqual(hashlib.sha256(prefix + suffix).digest(),
+                                 hashlib.sha256(before + after).digest())
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    async def test_sustained_idle_delay_re_registers_remote_port(self):
+        server = await self.server()
+        self.remote_forwarded = []
+        async with FaultProxy(server.get_port()) as proxy:
+            tunnel = self.tunnel(proxy, kind='R')
+            await self.start(Config(tunnels=[tunnel]),
+                             env={**os.environ, 'KROT_TEST_ROTATION_DEGRADATION_MS': '1500'})
+            await self.request('start', tunnel.id)
+            first = await self.wait(tunnel)
+            await self.exchange(first['port'])
+            async with asyncio.timeout(5):
+                while not (await self.request('snapshot'))['links'][tunnel.id]['rtt']['count']:
+                    await asyncio.sleep(.05)
+            proxy.connections[0].delay(.08)
+            status = await self.wait_for_replacement(tunnel)
+            self.assertEqual(first['port'], status['port'])
+            self.assertEqual(len(self.remote_forwarded), 2)
+            self.assertIsNot(self.remote_forwarded[0][0], self.remote_forwarded[1][0])
+            self.assertEqual(self.remote_forwarded[1][1], first['port'])
+            await self.exchange(status['port'])
+
+    async def test_failed_candidate_login_preserves_the_original_session(self):
+        key = asyncssh.generate_private_key('ssh-ed25519')
+        server = await self.server(client_key=key.convert_to_public())
+        key_path = self.path / 'rotation-key'
+        key_path.write_bytes(key.export_private_key())
+        key_path.chmod(0o600)
+        async with FaultProxy(server.get_port()) as proxy:
+            tunnel = self.tunnel(proxy)
+            tunnel.server.auth = 'key'
+            tunnel.server.key = str(key_path)
+            await self.start(Config(tunnels=[tunnel]),
+                             env={**os.environ, 'KROT_TEST_ROTATION_DEGRADATION_MS': '1500'})
+            await self.request('start', tunnel.id)
+            first = await self.wait(tunnel)
+            async with asyncio.timeout(5):
+                while not (await self.request('snapshot'))['links'][tunnel.id]['rtt']['count']:
+                    await asyncio.sleep(.05)
+            original = proxy.connections[0]
+            self.reject_client_keys = True
+            original.delay(.08)
+            async with asyncio.timeout(18):
+                while True:
+                    snapshot = await self.request('snapshot')
+                    self.assertFalse(snapshot['prompts'])
+                    if 'Не удалось заменить SSH-сессию' in '\n'.join(snapshot['runtimes'][tunnel.id]['logs']):
+                        break
+                    await asyncio.sleep(.05)
+            original.restore()
+            self.assertEqual(len(proxy.connections), 2)
+            self.assertEqual(snapshot['links'][tunnel.id]['reconnects'], 0)
+            self.assertEqual(snapshot['runtimes'][tunnel.id]['started_at'], first['started_at'])
+            await self.exchange(first['port'])
+
+    async def test_rotation_with_a_password_only_offers_manual_reconnect(self):
+        server = await self.server(password='interactive-rotation-password')
+        async with FaultProxy(server.get_port()) as proxy:
+            tunnel = self.tunnel(proxy)
+            tunnel.server.auth = 'password'
+            await self.start(Config(tunnels=[tunnel]))
+            await self.request('start', tunnel.id)
+            await self.wait(tunnel, credentials={proxy.get_port(): 'interactive-rotation-password'})
+            proxy.connections[0].blackhole()
+            async with asyncio.timeout(18):
+                while True:
+                    snapshot = await self.request('snapshot')
+                    self.assertFalse(snapshot['prompts'])
+                    if 'Переподключите туннель вручную' in '\n'.join(snapshot['runtimes'][tunnel.id]['logs']):
+                        break
+                    await asyncio.sleep(.05)
+            self.assertEqual(len(proxy.connections), 1)
+            self.assertEqual(snapshot['links'][tunnel.id]['reconnects'], 0)
+            self.assert_journal_has_no('interactive-rotation-password')
+
+    async def test_rotation_can_be_turned_off_per_tunnel(self):
+        server = await self.server()
+        async with FaultProxy(server.get_port()) as proxy:
+            tunnel = self.tunnel(proxy)
+            tunnel.rotate_session = False
+            await self.start(Config(tunnels=[tunnel]),
+                             env={**os.environ, 'KROT_TEST_ROTATION_DEGRADATION_MS': '1500'})
+            await self.request('start', tunnel.id)
+            first = await self.wait(tunnel)
+            async with asyncio.timeout(5):
+                while not (await self.request('snapshot'))['links'][tunnel.id]['rtt']['count']:
+                    await asyncio.sleep(.05)
+            proxy.connections[0].delay(.08)
+            await asyncio.sleep(13)
+            snapshot = await self.request('snapshot')
+            self.assertEqual(len(proxy.connections), 1)
+            self.assertEqual(snapshot['links'][tunnel.id]['reconnects'], 0)
+            self.assertEqual(snapshot['runtimes'][tunnel.id]['started_at'], first['started_at'])
+            await self.exchange(first['port'])
+
+    async def test_a_healthy_large_transfer_does_not_replace_the_session(self):
+        server = await self.server()
+        async with FaultProxy(server.get_port()) as proxy:
+            tunnel = self.tunnel(proxy)
+            await self.start(Config(tunnels=[tunnel]))
+            await self.request('start', tunnel.id)
+            await self.wait(tunnel)
+            reader, writer = await asyncio.open_connection('127.0.0.1', tunnel.port)
+            payload = os.urandom(65536)
+            try:
+                for _ in range(32):
+                    writer.write(payload)
+                    await writer.drain()
+                    self.assertEqual(await asyncio.wait_for(reader.readexactly(len(payload)), 3), payload)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            snapshot = await self.request('snapshot')
+            self.assertEqual(snapshot['links'][tunnel.id]['reconnects'], 0)
+            self.assertEqual(len(proxy.connections), 1)
+
     async def test_network_reconnect_reuses_memory_password(self):
         server = await self.server(password='memory-password')
         tunnel = self.tunnel(server)
@@ -884,7 +1045,7 @@ class RustIntegration(unittest.IsolatedAsyncioTestCase):
                 if status['state'] == 'running' and status['started_at'] != first['started_at']:
                     break
                 await asyncio.sleep(.05)
-        # A reconnected tunnel listens on a newly chosen port.
+        self.assertEqual(status['port'], first['port'])
         await self.exchange(status['port'])
 
     async def test_background_command_detaches_and_duplicate_owner_fails(self):

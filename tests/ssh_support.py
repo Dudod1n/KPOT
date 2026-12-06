@@ -47,6 +47,7 @@ class Tunnel:
     target: str = ''
     target_port: int = 80
     reconnect: bool = True
+    rotate_session: bool = True
     jumps_enabled: bool = False
     jumps: list[Endpoint] = field(default_factory=list)
     enabled: bool = False
@@ -74,8 +75,12 @@ class Store:
         return self.path.with_name(self.path.name + '.known_hosts.json')
 
     def save(self, config):
-        self.path.write_text(json.dumps({'version': 1, **asdict(config)},
-                                        ensure_ascii=False, allow_nan=False), encoding='utf-8')
+        data = {'version': 1, **asdict(config)}
+        for tunnel in data['tunnels']:
+            if tunnel['rotate_session']:
+                del tunnel['rotate_session']
+        self.path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False),
+                             encoding='utf-8')
 
     def load(self):
         data = json.loads(self.path.read_text(encoding='utf-8'))
@@ -383,13 +388,15 @@ class Server(asyncssh.SSHServer):
 
     def validate_public_key(self, username, key):
         accepted = self.client_key if isinstance(self.client_key, (list, tuple)) else [self.client_key]
-        return key in accepted
+        return not getattr(self.owner, 'reject_client_keys', False) and key in accepted
 
     def connection_requested(self, host, port, orig_host, orig_port):
         self.owner.forwarded.append(port)
         return True
 
     def server_requested(self, host, port):
+        if hasattr(self.owner, "remote_forwarded"):
+            self.owner.remote_forwarded.append((self.conn, port))
         return True
 
 

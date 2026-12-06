@@ -4145,6 +4145,7 @@ fn form_view(ui: &mut egui::Ui, form: &mut TunnelForm, max_height: f32) -> Dialo
                     let mut jumps_changed = false;
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut form.draft.reconnect, "Восстанавливать после разрыва");
+                        ui.checkbox(&mut form.draft.rotate_session, "Переподключать при ухудшении связи");
                         jumps_changed = ui
                             .checkbox(&mut form.draft.jumps_enabled, "Подключаться через jump-хосты")
                             .changed();
@@ -4276,6 +4277,7 @@ mod tests {
             target: "db.internal".into(),
             target_port: 5432,
             reconnect: true,
+            rotate_session: true,
             enabled: true,
             jumps_enabled: false,
             jumps: Vec::new(),

@@ -50,18 +50,51 @@ pub(super) struct Observation {
     pub(super) closed: bool,
 }
 
-#[derive(Default)]
 pub(super) struct Monitor {
+    degradation: Duration,
     health: Health,
     best_rtt: Option<Duration>,
     peak_rx_bps: u64,
     peak_tx_bps: u64,
     abnormal_since: Option<(Instant, Reason)>,
+    replacement: Option<Reason>,
     normal_since: Option<Instant>,
 }
 
+impl Default for Monitor {
+    fn default() -> Self {
+        Self {
+            degradation: DEGRADATION,
+            health: Health::Healthy,
+            best_rtt: None,
+            peak_rx_bps: 0,
+            peak_tx_bps: 0,
+            abnormal_since: None,
+            replacement: None,
+            normal_since: None,
+        }
+    }
+}
+
 impl Monitor {
+    pub(super) fn for_tunnel() -> Self {
+        let degradation =
+            if std::env::var(crate::config::EPHEMERAL_PORTS_VARIABLE).as_deref() == Ok("1") {
+                std::env::var("KROT_TEST_ROTATION_DEGRADATION_MS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(Duration::from_millis)
+                    .filter(|value| !value.is_zero() && *value < DEGRADATION)
+            } else {
+                None
+            };
+        Self {
+            degradation: degradation.unwrap_or(DEGRADATION),
+            ..Self::default()
+        }
+    }
     pub(super) fn observe(&mut self, now: Instant, sample: Observation) -> Health {
+        self.replacement = None;
         if sample.closed || self.health == Health::Closed {
             self.health = Health::Closed;
             return self.health;
@@ -77,10 +110,11 @@ impl Monitor {
                 *best = (*best).min(rtt);
                 slow
             });
-        let lossy = sample.consecutive_losses >= 2
-            || (sample.recent_pings >= 10
-                && sample.recent_losses.saturating_mul(10) > sample.recent_pings);
-        let abnormal = if sample.silence >= SILENCE {
+        let lossy = !busy
+            && (sample.consecutive_losses >= 2
+                || (sample.recent_pings >= 10
+                    && sample.recent_losses.saturating_mul(10) > sample.recent_pings));
+        let abnormal = if !busy && sample.silence >= SILENCE {
             Some(Reason::Silence)
         } else if slow {
             Some(Reason::Delay)
@@ -95,8 +129,9 @@ impl Monitor {
             if reason != *previous {
                 (*since, *previous) = (now, reason);
             }
-            if reason == Reason::Silence || now.duration_since(*since) >= DEGRADATION {
+            if reason == Reason::Silence || now.duration_since(*since) >= self.degradation {
                 self.health = Health::Bad(reason);
+                self.replacement = Some(reason);
             } else if self.health == Health::Healthy {
                 self.health = Health::Suspect;
             }
@@ -111,10 +146,7 @@ impl Monitor {
     }
 
     pub(super) fn replacement_reason(&self) -> Option<Reason> {
-        match (self.health, self.abnormal_since) {
-            (Health::Bad(reason), Some((_, current))) if reason == current => Some(reason),
-            _ => None,
-        }
+        self.replacement
     }
 }
 
