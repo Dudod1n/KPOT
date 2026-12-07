@@ -4145,7 +4145,8 @@ fn form_view(ui: &mut egui::Ui, form: &mut TunnelForm, max_height: f32) -> Dialo
                     let mut jumps_changed = false;
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut form.draft.reconnect, "Восстанавливать после разрыва");
-                        ui.checkbox(&mut form.draft.rotate_session, "Переподключать при ухудшении связи");
+                        ui.checkbox(&mut form.draft.rotate_session, "Ротация")
+                            .on_hover_text("Переподключать при ухудшении связи или после 12 часов работы");
                         jumps_changed = ui
                             .checkbox(&mut form.draft.jumps_enabled, "Подключаться через jump-хосты")
                             .changed();
@@ -5668,8 +5669,13 @@ mod tests {
                 render(&mut app, &ctx, size.into());
             }
             let output = render(&mut app, &ctx, size.into());
-            for label in ["Подключаться через jump-хосты", "Отмена", "Сохранить"]
-            {
+            for label in [
+                "Восстанавливать после разрыва",
+                "Ротация",
+                "Подключаться через jump-хосты",
+                "Отмена",
+                "Сохранить",
+            ] {
                 let rect = text_rect(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
                 assert!(
                     output.shapes.iter().any(|shape| {
