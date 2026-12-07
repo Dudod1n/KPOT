@@ -1536,21 +1536,38 @@ impl Desktop {
                     .inner_margin(egui::Margin::symmetric(20, 10)),
             )
             .show(ctx, |ui| {
-                let mut narrow = true;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    style::mole(ui, 2.0, style::Pose::default(), &pal);
-                    ui.label(
-                        RichText::new("КРОТ / ДИСПЕТЧЕРСКАЯ")
+                    let tabs = [(View::Tunnels, "1 Туннели"), (View::Apps, "2 Приложения")];
+                    let title = |label| {
+                        RichText::new(label)
                             .family(style::bold())
                             .size(18.0)
-                            .color(pal.ink),
-                    );
+                            .color(pal.ink)
+                    };
+                    style::mole(ui, 2.0, style::Pose::default(), &pal);
+                    let long_title = title("КРОТ / ДИСПЕТЧЕРСКАЯ");
+                    let tabs_width = tabs
+                        .iter()
+                        .map(|&(_, label)| {
+                            header_button_width(ui, RichText::new(label).family(style::bold()))
+                        })
+                        .sum::<f32>();
+                    let min_width =
+                        header_text_width(ui, long_title.clone(), egui::TextStyle::Body)
+                            + tabs_width
+                            + header_actions_width(ui, HEADER_KEYS)
+                            + 8.0
+                            + 4.0 * ui.spacing().item_spacing.x;
+                    if ui.available_width() >= min_width {
+                        ui.label(long_title);
+                    } else {
+                        ui.label(title("КРОТ"))
+                            .on_hover_text("КРОТ / ДИСПЕТЧЕРСКАЯ");
+                    }
                     ui.add_space(8.0);
-                    for (view, label) in
-                        [(View::Tunnels, "1 Туннели"), (View::Apps, "2 Приложения")]
-                    {
+                    for (view, label) in tabs {
                         if ui
                             .add(style::choice(label, self.view == view, &pal))
                             .clicked()
@@ -1558,22 +1575,10 @@ impl Desktop {
                             self.view = view;
                         }
                     }
-                    let actions_id = header_actions_id();
-                    let need = ctx
-                        .data(|data| data.get_temp::<f32>(actions_id))
-                        .unwrap_or(0.0);
-                    if ui.available_width() >= need {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.header_actions(ui, ctx, &pal);
-                        });
-                        narrow = false;
-                    }
-                });
-                if narrow {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.header_actions(ui, ctx, &pal);
                     });
-                }
+                });
             });
         self.summary(ctx, &pal);
         if !self.error.is_empty() {
@@ -1647,16 +1652,22 @@ impl Desktop {
     }
     /// Header actions from the right edge: version, then Q, ?, S and N.
     fn header_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Pal) {
-        ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
-        ui.spacing_mut().item_spacing.x = 6.0;
+        let apps = self.view == View::Apps;
+        let labels = [
+            "Q Выход",
+            "? Справка",
+            "S Настройки",
+            if apps {
+                "N Новое правило"
+            } else {
+                "N Новый туннель"
+            },
+        ];
+        let compact = ui.available_width() < header_actions_width(ui, labels);
         let version_response = ui
             .add_enabled(
                 self.dialog.is_none() && self.confirm.is_none() && self.update.is_none(),
-                egui::Link::new(
-                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                        .monospace()
-                        .color(pal.dim),
-                ),
+                egui::Link::new(RichText::new(HEADER_VERSION).monospace().color(pal.dim)),
             )
             .on_hover_text("О программе");
         if version_response.clicked() {
@@ -1668,49 +1679,34 @@ impl Desktop {
             });
             self.dialog = Some(Dialog::About);
         }
-        if ui.add(style::secondary("Q Выход", pal)).clicked() {
+        let button = |ui: &mut egui::Ui, enabled, index: usize| {
+            let full = labels[index];
+            let label = if compact { HEADER_KEYS[index] } else { full };
+            let response = ui.add_enabled(enabled, style::secondary(label, pal));
+            if compact {
+                response
+                    .on_hover_text(full)
+                    .on_disabled_hover_text(full)
+                    .clicked()
+            } else {
+                response.clicked()
+            }
+        };
+        if button(ui, true, 0) {
             self.request_exit();
         }
-        if ui.add(style::secondary("? Справка", pal)).clicked() {
+        if button(ui, true, 1) {
             self.dialog = Some(Dialog::Help);
         }
-        if ui
-            .add_enabled(
-                self.snapshot.is_some(),
-                style::secondary("S Настройки", pal),
-            )
-            .clicked()
-        {
+        if button(ui, self.snapshot.is_some(), 2) {
             self.open_settings(ctx);
         }
-        let apps = self.view == View::Apps;
-        if ui
-            .add_enabled(
-                self.snapshot.is_some(),
-                style::secondary(
-                    if apps {
-                        "N Новое правило"
-                    } else {
-                        "N Новый туннель"
-                    },
-                    pal,
-                ),
-            )
-            .clicked()
-        {
+        if button(ui, self.snapshot.is_some(), 3) {
             self.dialog = Some(if apps {
                 Dialog::AppForm(Box::new(AppForm::new(None)))
             } else {
                 Dialog::Form(Box::new(TunnelForm::new(None)))
             });
-        }
-        // The first pass only measures; layout settles before anything is shown or clicked.
-        let width = ui.min_rect().width() + 12.0;
-        let id = header_actions_id();
-        let known = ctx.data(|data| data.get_temp::<f32>(id));
-        if known.is_none_or(|known| (known - width).abs() > 0.5) {
-            ctx.data_mut(|data| data.insert_temp(id, width));
-            ctx.request_discard("header actions measured");
         }
     }
     /// The line under the header: state lights, «РАБОТАЮТ N ИЗ M» and, for long lists, filters.
@@ -3419,9 +3415,37 @@ struct Row {
     lever: bool,
 }
 
-/// Temp-data key for the measured width of the header actions.
-fn header_actions_id() -> egui::Id {
-    egui::Id::new("header_actions_width")
+const HEADER_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const HEADER_KEYS: [&str; 4] = ["Q", "?", "S", "N"];
+
+fn header_text_width(ui: &egui::Ui, text: RichText, fallback: egui::TextStyle) -> f32 {
+    egui::WidgetText::from(text)
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            fallback,
+        )
+        .size()
+        .x
+}
+
+fn header_button_width(ui: &egui::Ui, text: RichText) -> f32 {
+    (header_text_width(ui, text, egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.x)
+        .max(ui.spacing().interact_size.x)
+}
+
+fn header_actions_width(ui: &egui::Ui, labels: [&str; 4]) -> f32 {
+    let buttons: f32 = labels
+        .iter()
+        .map(|label| header_button_width(ui, RichText::new(*label)))
+        .sum();
+    let version = header_text_width(
+        ui,
+        RichText::new(HEADER_VERSION).monospace(),
+        egui::TextStyle::Body,
+    );
+    buttons + version + 5.0 * ui.spacing().item_spacing.x
 }
 
 /// A list card: side strip, mode badge, name, route, state and the lever on the right.
@@ -4331,6 +4355,92 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn header_actions_and_tabs_stay_on_one_row_at_supported_widths() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.initialized = true;
+        app.snapshot = Some(snapshot());
+
+        for view in [View::Tunnels, View::Apps] {
+            app.view = view;
+            for (width, compact) in [
+                (700.0, true),
+                (715.0, true),
+                (750.0, true),
+                (1000.0, true),
+                (1280.0, false),
+                (1920.0, false),
+                (700.0, true),
+            ] {
+                render(&mut app, &ctx, [width, 500.0]);
+                let output = render(&mut app, &ctx, [width, 500.0]);
+                let tab = text_rect(&output, "1 Туннели").unwrap();
+                let actions = if compact {
+                    ["N", "S", "?", "Q"]
+                } else {
+                    [
+                        if view == View::Tunnels {
+                            "N Новый туннель"
+                        } else {
+                            "N Новое правило"
+                        },
+                        "S Настройки",
+                        "? Справка",
+                        "Q Выход",
+                    ]
+                };
+                for label in ["2 Приложения", concat!("v", env!("CARGO_PKG_VERSION"))]
+                    .into_iter()
+                    .chain(actions)
+                {
+                    let rect = text_rect(&output, label)
+                        .unwrap_or_else(|| panic!("Missing {label} at {width}"));
+                    assert!(
+                        (rect.center().y - tab.center().y).abs() < 3.0,
+                        "{label} at {width}: {rect:?}"
+                    );
+                    assert!(
+                        rect.left() >= tab.right() && rect.right() <= width - 18.0,
+                        "{label} at {width}: {rect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_header_buttons_open_the_same_actions_by_click() {
+        for (view, key) in [
+            (View::Tunnels, "N"),
+            (View::Apps, "N"),
+            (View::Tunnels, "S"),
+            (View::Tunnels, "?"),
+            (View::Tunnels, "Q"),
+        ] {
+            let ctx = egui::Context::default();
+            configure(&ctx, "dark");
+            let mut app = Desktop::new(None, true);
+            app.initialized = true;
+            app.snapshot = Some(snapshot());
+            app.view = view;
+            render(&mut app, &ctx, [700.0, 500.0]);
+            click_label(&mut app, &ctx, key);
+            assert!(
+                matches!(
+                    (view, key, &app.dialog, &app.confirm),
+                    (View::Tunnels, "N", Some(Dialog::Form(_)), None)
+                        | (View::Apps, "N", Some(Dialog::AppForm(_)), None)
+                        | (_, "S", Some(Dialog::Settings(_)), None)
+                        | (_, "?", Some(Dialog::Help), None)
+                        | (_, "Q", None, Some(Confirm::Exit))
+                ),
+                "Click did not open the action for {key}"
+            );
+        }
+    }
+
     fn input_frame(
         app: &mut Desktop,
         ctx: &egui::Context,
@@ -4390,6 +4500,8 @@ mod tests {
             .find_map(|shape| find(&shape.shape, label))
     }
     fn click_label(app: &mut Desktop, ctx: &egui::Context, label: &str) -> egui::FullOutput {
+        // Seed the previous frame used by egui for pointer hit testing.
+        render(app, ctx, [700.0, 500.0]);
         let output = render(app, ctx, [700.0, 500.0]);
         let pos = text_rect(&output, label)
             .unwrap_or_else(|| panic!("Missing {label}"))
