@@ -260,6 +260,7 @@ pub fn run(
         "КРОТ",
         desktop::native_options(),
         Box::new(move |cc| {
+            desktop::fit_initial_window(&cc.egui_ctx);
             desktop::configure(&cc.egui_ctx, crate::config::THEMES[0]);
             let (tx, rx) = mpsc::channel();
             let mut app = Launcher {
