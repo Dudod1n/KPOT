@@ -47,6 +47,7 @@ class Tunnel:
     target: str = ''
     target_port: int = 80
     reconnect: bool = True
+    rotate_session: bool = True
     jumps_enabled: bool = False
     jumps: list[Endpoint] = field(default_factory=list)
     enabled: bool = False
@@ -74,8 +75,12 @@ class Store:
         return self.path.with_name(self.path.name + '.known_hosts.json')
 
     def save(self, config):
-        self.path.write_text(json.dumps({'version': 1, **asdict(config)},
-                                        ensure_ascii=False, allow_nan=False), encoding='utf-8')
+        data = {'version': 1, **asdict(config)}
+        for tunnel in data['tunnels']:
+            if tunnel['rotate_session']:
+                del tunnel['rotate_session']
+        self.path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False),
+                             encoding='utf-8')
 
     def load(self):
         data = json.loads(self.path.read_text(encoding='utf-8'))
@@ -238,6 +243,130 @@ def kill_group(process):
         os.killpg(process.pid, signal.SIGKILL)
 
 
+class FaultConnection:
+    """Faults are scoped to this TCP connection and affect both directions."""
+
+    def __init__(self):
+        self.sent = 0
+        self.received = 0
+        self._mode = ('normal', 0, 0)
+        self._changed = asyncio.Event()
+
+    def _set(self, kind, value=0, burst=0):
+        self._mode = (kind, value, burst)
+        self._changed.set()
+        self._changed = asyncio.Event()
+
+    def blackhole(self):
+        self._set('blackhole')
+
+    def delay(self, seconds):
+        self._set('delay', seconds)
+
+    def throttle(self, bytes_per_second, burst=65536):
+        if bytes_per_second <= 0 or burst <= 0:
+            raise ValueError('Rate and burst must be positive')
+        self._set('throttle', bytes_per_second, burst)
+
+    def restore(self):
+        self._set('normal')
+
+    async def _copy(self, reader, writer, counter):
+        clock = asyncio.get_running_loop().time
+        mode_seen = None
+        tokens = updated = 0
+        while data := await reader.read(65536):
+            while True:
+                changed = self._changed
+                kind, value, burst = self._mode
+                if kind == 'blackhole':
+                    await changed.wait()
+                    continue
+                if kind == 'delay':
+                    wait = value
+                elif kind == 'throttle':
+                    now = clock()
+                    if changed is not mode_seen:
+                        tokens, updated = burst, now
+                    tokens = min(burst, tokens + (now - updated) * value)
+                    wait = max(0, len(data) - tokens) / value
+                    tokens, updated = max(0, tokens - len(data)), now + wait
+                else:
+                    wait = 0
+                mode_seen = changed
+                if wait > 0:
+                    try:
+                        await asyncio.wait_for(changed.wait(), wait)
+                        continue
+                    except TimeoutError:
+                        pass
+                writer.write(data)
+                await writer.drain()
+                setattr(self, counter, getattr(self, counter) + len(data))
+                break
+        writer.write_eof()
+
+
+class FaultProxy:
+    """Loopback TCP proxy for testing application reaction to a degraded SSH connection."""
+
+    def __init__(self, target_port):
+        self._target_port = target_port
+        self.connections = []
+        self._tasks = set()
+        self._closing = False
+
+    async def __aenter__(self):
+        self._server = await asyncio.start_server(self._serve, '127.0.0.1', 0)
+        return self
+
+    async def __aexit__(self, *exc):
+        self._closing = True
+        self._server.close()
+        # wait_closed() also waits for accepted connections. Stop the pumps and close
+        # their streams first, including connections with deliberately blocked traffic.
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self._server.wait_closed()
+
+    def get_port(self):
+        return self._server.sockets[0].getsockname()[1]
+
+    async def _serve(self, inbound, client):
+        task = asyncio.current_task()
+        self._tasks.add(task)
+        server = None
+        try:
+            if self._closing:
+                return
+            connection = FaultConnection()
+            self.connections.append(connection)
+            outbound, server = await asyncio.open_connection('127.0.0.1', self._target_port)
+            try:
+                async with asyncio.TaskGroup() as pipes:
+                    pipes.create_task(connection._copy(inbound, server, 'sent'))
+                    pipes.create_task(connection._copy(outbound, client, 'received'))
+            except* OSError:
+                # Normally an SSH peer closes both streams; a reset also ends both pumps.
+                pass
+        except OSError:
+            pass
+        finally:
+            for writer in (client, server):
+                if writer is not None:
+                    if self._closing:
+                        writer.transport.abort()
+                    else:
+                        writer.close()
+            for writer in (client, server):
+                if writer is not None:
+                    with contextlib.suppress(OSError):
+                        await writer.wait_closed()
+            self._tasks.discard(task)
+
+
 class Server(asyncssh.SSHServer):
     def __init__(self, owner, password, client_key):
         self.owner, self.password, self.client_key = owner, password, client_key
@@ -264,13 +393,15 @@ class Server(asyncssh.SSHServer):
 
     def validate_public_key(self, username, key):
         accepted = self.client_key if isinstance(self.client_key, (list, tuple)) else [self.client_key]
-        return key in accepted
+        return not getattr(self.owner, 'reject_client_keys', False) and key in accepted
 
     def connection_requested(self, host, port, orig_host, orig_port):
         self.owner.forwarded.append(port)
         return True
 
     def server_requested(self, host, port):
+        if hasattr(self.owner, "remote_forwarded"):
+            self.owner.remote_forwarded.append((self.conn, port))
         return True
 
 
