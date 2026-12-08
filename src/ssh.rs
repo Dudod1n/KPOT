@@ -301,20 +301,30 @@ impl Manager {
             })
             .collect()
     }
+    async fn link_handles(&self) -> Vec<(String, Arc<crate::link::Link>)> {
+        self.0
+            .state
+            .lock()
+            .await
+            .links
+            .iter()
+            .map(|(id, link)| (id.clone(), link.clone()))
+            .collect()
+    }
     /// The session measurement of every started tunnel.
     pub async fn link_snapshot(&self) -> HashMap<String, crate::link::LinkStats> {
-        let links: Vec<_> = {
-            let state = self.0.state.lock().await;
-            state
-                .links
-                .iter()
-                .map(|(id, link)| (id.clone(), link.clone()))
-                .collect()
-        };
-        links
+        self.link_handles()
+            .await
             .into_iter()
             .map(|(id, link)| (id, link.stats()))
             .collect()
+    }
+    pub(crate) async fn journal_link_samples(&self) {
+        for (id, link) in self.link_handles().await {
+            if let Some(sample) = link.take_journal_sample() {
+                crate::journal::write_link_sample(&id, &sample);
+            }
+        }
     }
     /// The measurement of a started tunnel, which also leads to its session for tests.
     pub async fn link(&self, id: &str) -> Option<Arc<crate::link::Link>> {

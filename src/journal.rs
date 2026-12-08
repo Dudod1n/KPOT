@@ -14,7 +14,11 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
 use crate::config::{Store, restrict_access};
+use crate::link::JournalSample;
 
 /// One file stays below this size; on overflow it becomes `<file>.1`, replacing the older part.
 pub const MAX_BYTES: u64 = 1024 * 1024;
@@ -188,6 +192,26 @@ pub fn write(level: Level, text: &str) {
     }
 }
 
+pub(crate) fn write_link_sample(tunnel_id: &str, sample: &JournalSample) {
+    write(Level::Info, &link_sample_line(tunnel_id, sample));
+}
+
+/// One marker and one JSON object. Hash unusually long, manually assigned IDs so they
+/// cannot exhaust the line limit even when JSON escaping expands them.
+fn link_sample_line(tunnel_id: &str, sample: &JournalSample) -> String {
+    let payload = if tunnel_id.len() <= 256 {
+        json!({"tunnel_id": tunnel_id, "metrics": sample})
+    } else {
+        json!({"tunnel_id_sha256": hex::encode(Sha256::digest(tunnel_id)), "metrics": sample})
+    };
+    let payload = payload
+        .to_string()
+        .replace('\u{85}', "\\u0085")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    format!("link_sample {payload}")
+}
+
 /// Records the start once the process owns its configuration, so a refused second copy
 /// does not look like a restart.
 pub fn started(process: &str) {
@@ -271,6 +295,40 @@ mod tests {
             .unwrap()
             .with_ymd_and_hms(2026, 11, 21, 10, 0, 0)
             .unwrap()
+    }
+
+    #[test]
+    fn link_sample_is_one_parseable_line_with_only_an_id_and_metrics() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json.log");
+        let mut journal = Journal::new(path.clone());
+        let link = crate::link::Link::new();
+        link.connected();
+        let sample = link.take_journal_sample().unwrap();
+        let id = "test\"\\\u{2028}id";
+        journal.write(&time(), Level::Info, &link_sample_line(id, &sample));
+        let long_id = "\"".repeat(4096);
+        journal.write(&time(), Level::Info, &link_sample_line(&long_id, &sample));
+        let content = fs::read_to_string(path).unwrap();
+        let records = content
+            .lines()
+            .map(|line| {
+                let (_, payload) = line.split_once(" INFO  link_sample ").unwrap();
+                serde_json::from_str::<serde_json::Value>(payload).unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 2);
+        assert!(!content.contains('\u{2028}'));
+        assert_eq!(records[0]["tunnel_id"], id);
+        assert_eq!(
+            records[1]["tunnel_id_sha256"],
+            hex::encode(Sha256::digest(long_id))
+        );
+        assert_eq!(records[0]["metrics"], records[1]["metrics"]);
+        assert!(records[0]["metrics"]["p50_us"].is_null());
+        assert!(records[0]["metrics"]["p95_us"].is_null());
+        assert_eq!(records[0].as_object().unwrap().len(), 2);
+        assert_eq!(records[1].as_object().unwrap().len(), 2);
     }
 
     #[test]
