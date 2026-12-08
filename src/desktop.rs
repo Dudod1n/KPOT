@@ -6623,11 +6623,12 @@ mod tests {
         snapshot
             .udp_helper
             .insert("rule".into(), Default::default());
+        snapshot.udp_rules.insert("rule".into(), Default::default());
         app.snapshot = Some(snapshot.clone());
         // The first frame at a new size still applies the offset scrolled in the small window.
         render(&mut app, &ctx, [1000.0, 720.0]);
         let output = render(&mut app, &ctx, [1000.0, 720.0]);
-        assert!(text_rect(&output, "UDP через сервер: работает, уровень 1").is_some());
+        assert!(text_rect(&output, "UDP через сервер: работает").is_some());
         assert!(text_rect(&output, "Выключить UDP").is_some());
 
         app.view = View::Apps;
@@ -6635,15 +6636,9 @@ mod tests {
         // A tall window shows the whole card; smaller ones scroll to it.
         let output = render(&mut app, &ctx, [1000.0, 1200.0]);
         assert!(text_rect(&output, "Туннелировать QUIC (UDP 443)").is_some());
-        assert!(
-            text_rect(
-                &output,
-                "Трафик: TCP и UDP через туннель; QUIC (UDP 443) блокируется, браузер переходит на TCP"
-            )
-            .is_some()
-        );
-        // The numbers line follows the helper's report.
-        assert!(text_rect(&output, "UDP: ↑ 0 · ↓ 0 датаграмм · потоков 0").is_some());
+        assert!(text_rect(&output, "UDP через туннель, QUIC блокируется").is_some());
+        // The numbers line follows the UDP counters for this rule.
+        assert!(text_rect(&output, "UDP: 0 активных потоков · ↑ 0 · ↓ 0 датаграмм").is_some());
         // A stopped rule or a missing helper does not claim tunnelling, relay or not.
         for state in ["stopped", "elevation"] {
             let mut stopped = snapshot.clone();
@@ -6651,31 +6646,15 @@ mod tests {
             app.snapshot = Some(stopped);
             let output = render(&mut app, &ctx, [1000.0, 1200.0]);
             assert!(
-                text_rect(
-                    &output,
-                    "Трафик: правило сейчас не перехватывает приложение"
-                )
-                .is_some(),
+                text_rect(&output, "Перехват UDP сейчас выключен").is_some(),
                 "{state}"
             );
-            assert!(
-                text_rect(
-                    &output,
-                    "Трафик: TCP и UDP через туннель; QUIC (UDP 443) блокируется, браузер переходит на TCP"
-                )
-                .is_none()
-            );
+            assert!(text_rect(&output, "UDP через туннель, QUIC блокируется").is_none());
         }
         snapshot.udp_runtimes.clear();
         app.snapshot = Some(snapshot);
         let output = render(&mut app, &ctx, [1000.0, 1200.0]);
-        assert!(
-            text_rect(
-                &output,
-                "Трафик: только TCP; UDP через сервер ещё не работает, поэтому UDP блокируется"
-            )
-            .is_some()
-        );
+        assert!(text_rect(&output, "UDP блокируется до запуска помощника relay").is_some());
     }
     #[test]
     fn apps_tab_without_socks_tunnels_offers_one_and_keys_follow_the_active_tab() {
