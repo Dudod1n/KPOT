@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 
 import asyncssh
-from ssh_support import (Client, Config, Endpoint, FaultProxy, Frames, SSHFixtures, Store, attach_udp, endpoint_path,
+from ssh_support import (Client, Config, Endpoint, FaultProxy, Frames, SSHFixtures, Server, Store, attach_udp, endpoint_path,
                          kill_group)
 
 
@@ -874,8 +874,10 @@ class RustIntegration(unittest.IsolatedAsyncioTestCase):
                 snapshot = await self.request('snapshot')
                 self.assertFalse(snapshot['prompts'])
                 status = snapshot['runtimes'][tunnel.id]
-                self.assertEqual(status['state'], 'running')
+                states = ('running', 'reconnecting') if tunnel.kind == 'R' else ('running',)
+                self.assertIn(status['state'], states)
                 if any('SSH-сессия заменена' in line for line in status['logs']):
+                    self.assertEqual(status['state'], 'running')
                     self.assertIn('После: RTT', '\n'.join(status['logs']))
                     self.assertIn('SSH-сессия заменена', self.journal)
                     return status
@@ -932,6 +934,83 @@ class RustIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertIsNot(self.remote_forwarded[0][0], self.remote_forwarded[1][0])
             self.assertEqual(self.remote_forwarded[1][1], first['port'])
             await self.exchange(status['port'])
+
+    async def test_remote_rotation_waits_for_a_late_cancel_reply(self):
+        requests = asyncio.Queue()
+        method = '_process_cancel_tcpip_forward_global_request'
+        original = getattr(asyncssh.SSHServerConnection, method)
+
+        def hold_cancel_reply(connection, packet):
+            requests.put_nowait((connection, packet))
+
+        server = await self.server()
+        async with FaultProxy(server.get_port()) as proxy:
+            tunnel = self.tunnel(proxy, kind='R')
+            self.assertFalse(tunnel.reconnect)
+            await self.start(Config(tunnels=[tunnel]),
+                             env={**os.environ, 'KROT_TEST_ROTATION_DEGRADATION_MS': '1500'})
+            await self.request('start', tunnel.id)
+            first = await self.wait(tunnel)
+            reader, writer = await asyncio.open_connection('127.0.0.1', first['port'])
+
+            async def echo(payload):
+                writer.write(payload)
+                await writer.drain()
+                self.assertEqual(await asyncio.wait_for(reader.readexactly(len(payload)), 3), payload)
+
+            try:
+                await echo(b'before rotation')
+                async with asyncio.timeout(5):
+                    while not (await self.request('snapshot'))['links'][tunnel.id]['rtt']['count']:
+                        await asyncio.sleep(.05)
+                with patch.object(asyncssh.SSHServerConnection, method, hold_cancel_reply):
+                    proxy.connections[0].delay(.08)
+                    connection, packet = await asyncio.wait_for(requests.get(), 18)
+                    # Exceed the previous deadline, with the original TCP stream still usable.
+                    await asyncio.sleep(2.2)
+                    status = (await self.request('snapshot'))['runtimes'][tunnel.id]
+                    self.assertEqual(status['state'], 'reconnecting')
+                    self.assertNotIn('port', status)
+                    await echo(b'while the cancel is unanswered')
+                    original(connection, packet)
+                    status = await self.wait_for_replacement(tunnel, timeout=5)
+                    self.assertEqual(status['port'], first['port'])
+                    await self.exchange(first['port'])
+                    await echo(b'after registration on the candidate')
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    async def test_remote_rotation_recovers_after_candidate_and_rollback_refuse_port(self):
+        server = await self.server()
+        self.remote_forwarded = []
+        original = Server.server_requested
+
+        def reject_candidate_and_rollback(owner, host, port):
+            accepted = original(owner, host, port)
+            return accepted and len(self.remote_forwarded) not in (2, 3)
+
+        async with FaultProxy(server.get_port()) as proxy:
+            tunnel = self.tunnel(proxy, kind='R')
+            self.assertFalse(tunnel.reconnect)
+            with patch.object(Server, 'server_requested', reject_candidate_and_rollback):
+                await self.start(Config(tunnels=[tunnel]),
+                                 env={**os.environ, 'KROT_TEST_ROTATION_DEGRADATION_MS': '1500'})
+                await self.request('start', tunnel.id)
+                first = await self.wait(tunnel)
+                async with asyncio.timeout(5):
+                    while not (await self.request('snapshot'))['links'][tunnel.id]['rtt']['count']:
+                        await asyncio.sleep(.05)
+                proxy.connections[0].delay(.08)
+                async with asyncio.timeout(20):
+                    while len(self.remote_forwarded) < 4:
+                        status = (await self.request('snapshot'))['runtimes'][tunnel.id]
+                        self.assertNotEqual(status['state'], 'error')
+                        await asyncio.sleep(.05)
+                status = await self.wait(tunnel)
+            self.assertEqual(status['port'], first['port'])
+            self.assertEqual([port for _, port in self.remote_forwarded[1:]], [first['port']] * 3)
+            await self.exchange(first['port'])
 
     async def test_failed_candidate_login_preserves_the_original_session(self):
         key = asyncssh.generate_private_key('ssh-ed25519')

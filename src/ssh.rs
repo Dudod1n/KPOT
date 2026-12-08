@@ -627,6 +627,18 @@ impl Manager {
         runtime.port = Some(port);
         update(id, runtime, "running", "Туннель работает");
     }
+    async fn remote_handoff(&self, id: &str, port: Option<u16>) {
+        let mut state = self.0.state.lock().await;
+        let runtime = state.runtimes.entry(id.into()).or_default();
+        if let Some(port) = port {
+            if runtime.port != Some(port) {
+                runtime.port = Some(port);
+                update(id, runtime, "running", "Удалённый порт SSH подтверждён.");
+            }
+        } else {
+            update(id, runtime, "reconnecting", "Переносим удалённый порт SSH.");
+        }
+    }
     async fn run(&self, tunnel: Tunnel, cancel: CancellationToken) {
         let credentials = Credentials::default();
         let link = Arc::new(crate::link::Link::new());
@@ -668,7 +680,7 @@ impl Manager {
             }
             let problem = result.err().unwrap_or(NETWORK);
             link.disconnected(problem.message);
-            if !tunnel.reconnect || !problem.retryable {
+            if (!tunnel.reconnect && !forwarding.restoring_remote()) || !problem.retryable {
                 self.state(&tunnel.id, "error", problem.message, None).await;
                 break;
             }
