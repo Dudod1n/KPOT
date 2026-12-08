@@ -1810,16 +1810,13 @@ impl Desktop {
                         .color(pal.ink),
                     );
                     if waiting > 0 {
-                        style::status_label(
-                            ui,
-                            RichText::new(if apps {
+                        ui.colored_label(
+                            pal.warn,
+                            if apps {
                                 format!("Без туннеля: {waiting}")
                             } else {
                                 format!("Ждут участия: {waiting}")
-                            }),
-                            Tone::Warn,
-                            motion_ms,
-                            pal,
+                            },
                         );
                     }
                 });
@@ -6874,13 +6871,35 @@ mod tests {
         configure(&ctx, "dark");
         let mut app = Desktop::new(None, true);
         app.initialized = true;
-        let mut snapshot = long_list();
+        let mut snapshot = lists_with_filterable_rows();
         snapshot.runtimes.get_mut("t1").unwrap().state = "error".into();
         app.snapshot = Some(snapshot);
         app.deferred.insert("p11".into());
-        let output = render(&mut app, &ctx, [1000.0, 800.0]);
-        assert!(text_rect(&output, "Ждут участия: 2").is_some());
-        assert!(text_rect(&output, "Ждут · 2").is_some());
+
+        for (view, total, waiting, filter) in [
+            (
+                View::Tunnels,
+                "РАБОТАЮТ 6 ИЗ 12",
+                "Ждут участия: 2",
+                "Ждут · 2",
+            ),
+            (
+                View::Apps,
+                "ЧЕРЕЗ ТУННЕЛЬ 2 ИЗ 10",
+                "Без туннеля: 2",
+                "Без туннеля · 2",
+            ),
+        ] {
+            app.view = view;
+            for size in [[700.0, 500.0], [1000.0, 800.0], [1280.0, 720.0]] {
+                let output = render(&mut app, &ctx, size);
+                let total = text_rect(&output, total).expect("Summary total is visible");
+                let count = text_rect(&output, waiting).expect("Summary count is visible");
+                assert!(count.left() >= total.right() && count.right() <= size[0] - 20.0);
+                assert!(total.y_range().contains(count.center().y));
+                assert!(text_rect(&output, filter).is_some());
+            }
+        }
     }
     #[test]
     fn switched_on_rule_without_interception_is_without_tunnel() {
