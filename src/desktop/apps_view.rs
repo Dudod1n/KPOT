@@ -88,41 +88,35 @@ impl Desktop {
             .map(|runtime| runtime.state.as_str())
             .unwrap_or("stopped")
     }
+    fn app_in_filter(&self, rule: &AppRule) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            in_filter(
+                snapshot.apps.len(),
+                self.app_filter,
+                Self::app_group(rule, self.app_state(rule)),
+            )
+        })
+    }
     pub(super) fn selected_app(&self) -> Option<AppRule> {
         self.snapshot
             .as_ref()?
             .apps
             .iter()
             .find(|rule| Some(&rule.id) == self.selected_app.as_ref())
+            .filter(|rule| self.app_in_filter(rule))
             .cloned()
     }
     pub(super) fn move_app_selection(&mut self, delta: isize) {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let rules = &snapshot.apps;
-        // Only the rows the list shows: a hidden rule must not be selected or toggled.
-        let shown: Vec<&str> = rules
+        let rows = snapshot
+            .apps
             .iter()
-            .filter(|rule| {
-                self.selected_app.as_ref() == Some(&rule.id)
-                    || in_filter(
-                        rules.len(),
-                        self.app_filter,
-                        Self::app_group(rule, self.app_state(rule)),
-                    )
-            })
-            .map(|rule| rule.id.as_str())
-            .collect();
-        if shown.is_empty() {
-            return;
-        }
-        let index = shown
-            .iter()
-            .position(|id| Some(*id) == self.selected_app.as_deref())
-            .unwrap_or(0);
-        let next = index.saturating_add_signed(delta).min(shown.len() - 1);
-        self.selected_app = Some(shown[next].to_owned());
+            .map(|rule| (rule.id.as_str(), self.app_in_filter(rule)));
+        let selected = move_in_filtered_list(rows, self.selected_app.as_deref(), delta);
+        self.reveal_app_selection |= self.selected_app != selected;
+        self.selected_app = selected;
     }
     pub(super) fn toggle_app(&mut self, ctx: &egui::Context, rule: &AppRule) {
         if !self.busy_apps.insert(rule.id.clone()) {
@@ -221,7 +215,8 @@ impl Desktop {
                 running += usize::from(state == "running");
                 style::Lamp {
                     tone,
-                    selected: self.selected_app.as_ref() == Some(&rule.id),
+                    selected: self.selected_app.as_ref() == Some(&rule.id)
+                        && self.app_in_filter(rule),
                     name: format!("{}: {label}", rule.name),
                     group: Self::app_group(rule, state),
                 }
@@ -230,11 +225,13 @@ impl Desktop {
         (lamps, running)
     }
     pub(super) fn apps_side(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Pal) {
-        let rules = self
+        let mut rules = self
             .snapshot
             .as_ref()
             .map(|snapshot| snapshot.apps.clone())
             .unwrap_or_default();
+        let has_rules = !rules.is_empty();
+        rules.retain(|rule| self.app_in_filter(rule));
         style::caps(ui, "Мои приложения", pal.dim);
         ui.add_space(6.0);
         egui::ScrollArea::vertical()
@@ -242,6 +239,10 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 if rules.is_empty() {
+                    if has_rules {
+                        ui.label(RichText::new("Нет правил в этой группе.").color(pal.dim));
+                        return;
+                    }
                     ui.add_space(16.0);
                     style::mole(ui, 3.0, style::Pose::default(), pal);
                     ui.add_space(8.0);
@@ -256,12 +257,7 @@ impl Desktop {
                 }
                 for rule in &rules {
                     let state = self.app_state(rule).to_owned();
-                    // The selected row stays while its new state is outside the filter.
-                    if self.selected_app.as_ref() != Some(&rule.id)
-                        && !in_filter(rules.len(), self.app_filter, Self::app_group(rule, &state))
-                    {
-                        continue;
-                    }
+                    let selected = self.selected_app.as_ref() == Some(&rule.id);
                     let (label, tone) = app_state_label(&state);
                     let color = tone_of(pal, tone);
                     let tunnel = self
@@ -288,7 +284,7 @@ impl Desktop {
                         ui,
                         pal,
                         &rule.id,
-                        self.selected_app.as_ref() == Some(&rule.id),
+                        selected,
                         &initial,
                         &rule.name,
                         &format!("→ {tunnel}"),
@@ -315,6 +311,9 @@ impl Desktop {
                             .inner
                         },
                     );
+                    if selected && std::mem::take(&mut self.reveal_app_selection) {
+                        row.response.scroll_to_me(None);
+                    }
                     if row.lever {
                         self.selected_app = Some(rule.id.clone());
                         self.toggle_app(ctx, rule);
@@ -331,6 +330,7 @@ impl Desktop {
         };
         let unavailable = snapshot.apps_unavailable.clone();
         let has_socks = snapshot.config.tunnels.iter().any(|t| t.kind == "D");
+        let has_rules = !snapshot.apps.is_empty();
         let detached = unavailable.is_empty() && !snapshot.divert_attached;
         let failure = snapshot.divert_error.clone();
         if !unavailable.is_empty() || detached {
@@ -380,9 +380,13 @@ impl Desktop {
                 });
             ui.add_space(12.0);
         }
+        let selected = self.selected_app();
+        if selected.is_none() && has_rules {
+            return;
+        }
         style::card(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if let Some(rule) = self.selected_app() {
+            if let Some(rule) = selected {
                 self.app_detail(ui, ctx, &rule, pal);
                 return;
             }
