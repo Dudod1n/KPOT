@@ -278,14 +278,18 @@ pub(super) fn group<R>(
 
 /// A labelled single-line text field; addresses and ports use the monospace font.
 pub(super) fn field(ui: &mut egui::Ui, label: &str, value: &mut String, pal: &Pal) {
-    ui.label(RichText::new(label).size(13.0).color(pal.dim));
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .font(egui::TextStyle::Monospace)
-            .margin(Vec2::new(10.0, 9.0))
-            .desired_width(f32::INFINITY),
-    );
+    ui.vertical(|ui| {
+        ui.label(RichText::new(label).size(13.0).color(pal.dim));
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .font(egui::TextStyle::Monospace)
+                .margin(Vec2::new(10.0, 9.0))
+                .desired_width(f32::INFINITY),
+        );
+    });
 }
+
+pub(super) const LEVER_WIDTH: f32 = 72.0;
 
 /// The lever switch of a tunnel or rule row. `busy` keeps the knob in the middle.
 pub(super) fn lever(
@@ -297,7 +301,7 @@ pub(super) fn lever(
     label: &str,
     motion: bool,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(72.0, 44.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(LEVER_WIDTH, 44.0), Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), on, label)
     });
@@ -403,13 +407,14 @@ pub(super) fn status_label(
     motion_ms: Option<u128>,
     pal: &Pal,
 ) {
+    let wrap = ui.style().wrap_mode.unwrap_or(egui::TextWrapMode::Wrap);
     ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), 0.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             status_dot(ui, tone, motion_ms, pal);
-            ui.add(egui::Label::new(text.color(tone_of(pal, tone))).wrap());
+            ui.add(egui::Label::new(text.color(tone_of(pal, tone))).wrap_mode(wrap));
         },
     );
 }
