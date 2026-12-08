@@ -52,6 +52,8 @@ pub struct Tunnel {
     pub target: String,
     pub target_port: u16,
     pub reconnect: bool,
+    #[serde(skip_serializing_if = "rotation_enabled")]
+    pub rotate_session: bool,
     pub jumps_enabled: bool,
     pub jumps: Vec<Endpoint>,
     pub enabled: bool,
@@ -69,11 +71,16 @@ impl Default for Tunnel {
             target: String::new(),
             target_port: 80,
             reconnect: true,
+            rotate_session: true,
             jumps_enabled: false,
             jumps: Vec::new(),
             enabled: false,
         }
     }
+}
+
+fn rotation_enabled(enabled: &bool) -> bool {
+    *enabled
 }
 
 impl Tunnel {
@@ -714,7 +721,25 @@ mod tests {
         assert_eq!(config.tunnels[0].server.key, "~/.ssh/id_ed25519");
         assert_eq!(config.tunnels[0].id.len(), 32);
         assert!(config.tunnels[0].reconnect);
+        assert!(config.tunnels[0].rotate_session);
         assert!(!config.tunnels[0].enabled);
+    }
+
+    #[test]
+    fn the_tunnel_can_disable_rotation_without_disabling_reconnect() {
+        let mut tunnel = tunnel("web");
+        assert!(
+            serde_json::to_value(&tunnel)
+                .unwrap()
+                .get("rotate_session")
+                .is_none()
+        );
+        tunnel.rotate_session = false;
+        let saved = serde_json::to_value(&tunnel).unwrap();
+        assert_eq!(saved["rotate_session"], false);
+        let loaded: Tunnel = serde_json::from_value(saved).unwrap();
+        assert!(!loaded.rotate_session);
+        assert!(loaded.reconnect);
     }
 
     #[test]
