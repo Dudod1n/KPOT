@@ -24,6 +24,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use zeroize::Zeroizing;
 
+mod forwarding;
+mod rotation;
+
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// About five seconds of consecutive accept errors.
@@ -173,6 +176,7 @@ struct State {
     credentials: HashMap<String, Credentials>,
     /// Measurement of each started tunnel's session, across its reconnects.
     links: HashMap<String, Arc<crate::link::Link>>,
+    health: HashMap<String, rotation::Health>,
 }
 struct Inner {
     known_hosts: PathBuf,
@@ -301,20 +305,30 @@ impl Manager {
             })
             .collect()
     }
+    async fn link_handles(&self) -> Vec<(String, Arc<crate::link::Link>)> {
+        self.0
+            .state
+            .lock()
+            .await
+            .links
+            .iter()
+            .map(|(id, link)| (id.clone(), link.clone()))
+            .collect()
+    }
     /// The session measurement of every started tunnel.
     pub async fn link_snapshot(&self) -> HashMap<String, crate::link::LinkStats> {
-        let links: Vec<_> = {
-            let state = self.0.state.lock().await;
-            state
-                .links
-                .iter()
-                .map(|(id, link)| (id.clone(), link.clone()))
-                .collect()
-        };
-        links
+        self.link_handles()
+            .await
             .into_iter()
             .map(|(id, link)| (id, link.stats()))
             .collect()
+    }
+    pub(crate) async fn journal_link_samples(&self) {
+        for (id, link) in self.link_handles().await {
+            if let Some(sample) = link.take_journal_sample() {
+                crate::journal::write_link_sample(&id, &sample);
+            }
+        }
     }
     /// The measurement of a started tunnel, which also leads to its session for tests.
     pub async fn link(&self, id: &str) -> Option<Arc<crate::link::Link>> {
@@ -631,10 +645,12 @@ impl Manager {
             tokio::spawn(async move { manager.udp_run(tunnel, cancel, credentials).await })
         });
         let mut delay = 1;
+        let mut forwarding =
+            forwarding::Forwarding::new(self, &tunnel, &credentials, &link, &cancel);
         loop {
             let mut attempt = Attempt::new(cancel.child_token());
             let result = {
-                let forward = self.forward(&tunnel, &mut attempt, &credentials, &link);
+                let forward = forwarding.run(&mut attempt);
                 tokio::pin!(forward);
                 tokio::select! {
                     biased;
@@ -642,6 +658,7 @@ impl Manager {
                     result = &mut forward => result,
                 }
             };
+            self.0.state.lock().await.health.remove(&tunnel.id);
             attempt.cleanup().await;
             if attempt.started {
                 delay = 1;
@@ -665,6 +682,7 @@ impl Manager {
             tokio::select! { _ = cancel.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(delay)) => {} }
             delay = (delay * 2).min(30);
         }
+        drop(forwarding);
         if let Some(udp) = udp {
             // The token is a child of `cancel`; a tunnel that stopped on an error cancels it here.
             udp.abort();
@@ -833,131 +851,6 @@ impl Manager {
             }
         }
     }
-    async fn forward(
-        &self,
-        tunnel: &Tunnel,
-        attempt: &mut Attempt,
-        credentials: &Credentials,
-        link: &Arc<crate::link::Link>,
-    ) -> std::result::Result<(), Problem> {
-        let (remote_send, mut remote_receive) = mpsc::channel(64);
-        let expected = Arc::new(StdMutex::new(None));
-        self.connect(
-            tunnel,
-            attempt,
-            credentials,
-            Purpose::Tunnel {
-                remote: remote_send,
-                expected: expected.clone(),
-            },
-        )
-        .await?;
-        let connection = attempt.sessions.last().cloned().ok_or(NETWORK)?;
-        let listening = if tunnel.kind == "R" {
-            *expected.lock().unwrap() = Some(RemoteRoute {
-                address: tunnel.bind.clone(),
-                port: tunnel.port,
-            });
-            let assigned =
-                timed(connection.tcpip_forward(unbracket(&tunnel.bind), u32::from(tunnel.port)))
-                    .await?
-                    .map_err(|error| match error {
-                        russh::Error::RequestDenied => Problem::terminal(
-                            "SSH-сервер не разрешил удалённый порт или порт уже занят.",
-                        ),
-                        _ => NETWORK,
-                    })?;
-            if tunnel.port == 0 {
-                // The server reports the port it chose and names it in forwarded channels.
-                let port = u16::try_from(assigned)
-                    .ok()
-                    .filter(|port| *port > 0)
-                    .ok_or(Problem::terminal(
-                        "SSH-сервер не сообщил выбранный удалённый порт.",
-                    ))?;
-                if let Some(route) = expected.lock().unwrap().as_mut() {
-                    route.port = port;
-                }
-                port
-            } else {
-                tunnel.port
-            }
-        } else {
-            let listener = timed(TcpListener::bind((unbracket(&tunnel.bind), tunnel.port)))
-                .await?
-                .map_err(bind_problem)?;
-            let port = listener.local_addr().map_err(bind_problem)?.port();
-            attempt.listener = Some(listener);
-            port
-        };
-        self.running(&tunnel.id, listening).await;
-        attempt.started = true;
-        link.connected();
-        {
-            // Pings share the session with the traffic; their failures never close it.
-            let (link, connection) = (link.clone(), connection.clone());
-            attempt.copies.spawn(async move {
-                link.probe(|| {
-                    let connection = connection.clone();
-                    async move { connection.send_ping().await.is_ok() && !connection.is_closed() }
-                })
-                .await;
-            });
-        }
-        {
-            // Tests run among the forwardings and stop with them, before the session is closed.
-            let (link, connection) = (link.clone(), connection.clone());
-            attempt
-                .copies
-                .spawn(async move { link.gate().serve(connection).await });
-        }
-        let counters = link.counters();
-        let mut check = tokio::time::interval(Duration::from_millis(100));
-        let mut backoff = AcceptBackoff::default();
-        loop {
-            tokio::select! {
-                _ = attempt.cancel.cancelled() => return Err(CANCELLED),
-                _ = check.tick() => if attempt.sessions.iter().any(|session| session.is_closed()) { return Err(attempt.failure.lock().unwrap().take().unwrap_or(NETWORK)); },
-                Some(_) = attempt.copies.join_next(), if !attempt.copies.is_empty() => {},
-                _ = tokio::time::sleep_until(backoff.resume_at()), if !backoff.ready() => backoff.resume(),
-                accepted = accept_optional(attempt.listener.as_ref()), if attempt.listener.is_some() && backoff.ready() => {
-                    let Ok((socket, origin)) = accepted else {
-                        // Retry a transient error; reconnect with a new listener if it persists.
-                        match backoff.failed() {
-                            1 => self.log(&tunnel.id, Level::Warn, "Ошибка приёма соединения на локальном порту; повторяем.").await,
-                            ACCEPT_ATTEMPTS.. => return Err(ACCEPT_FAILED),
-                            _ => {}
-                        }
-                        continue;
-                    };
-                    backoff.succeeded();
-                    let connection = connection.clone();
-                    let target = tunnel.target.clone();
-                    let port = tunnel.target_port;
-                    let dynamic = tunnel.kind == "D";
-                    let counters = counters.clone();
-                    attempt.copies.spawn(async move {
-                        let _ = local_connection(socket, origin, connection, dynamic, target, port, counters).await;
-                    });
-                },
-                Some((channel, reply)) = remote_receive.recv(), if tunnel.kind == "R" => {
-                    let target = tunnel.target.clone();
-                    let port = tunnel.target_port;
-                    let counters = counters.clone();
-                    attempt.copies.spawn(async move {
-                        match timed(TcpStream::connect((unbracket(&target), port))).await {
-                            Ok(Ok(mut socket)) => {
-                                reply.accept().await;
-                                let mut stream = crate::link::Counted::new(channel.into_stream(), counters);
-                                let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
-                            },
-                            _ => reply.reject(ChannelOpenFailure::ConnectFailed).await,
-                        }
-                    });
-                },
-            }
-        }
-    }
     /// Opens the SSH session to the tunnel's server through its jump hosts and logs in.
     /// The session ends up last in `attempt.sessions`.
     async fn connect(
@@ -970,10 +863,14 @@ impl Manager {
         if attempt.cancel.is_cancelled() {
             return Err(CANCELLED);
         }
-        let interactive = matches!(purpose, Purpose::Tunnel { .. });
-        let (remote, expected) = match purpose {
-            Purpose::Tunnel { remote, expected } => (Some(remote), expected),
-            Purpose::Udp => (None, Arc::new(StdMutex::new(None))),
+        let udp = matches!(purpose, Purpose::Udp);
+        let (interactive, remote, expected) = match purpose {
+            Purpose::Tunnel {
+                remote,
+                expected,
+                interactive,
+            } => (interactive, Some(remote), expected),
+            Purpose::Udp => (false, None, Arc::new(StdMutex::new(None))),
         };
         let jumps = if tunnel.jumps_enabled {
             tunnel.jumps.as_slice()
@@ -1019,7 +916,7 @@ impl Manager {
                 Box::new(
                     interruptible(
                         &attempt.cancel,
-                        first_hop(unbracket(&endpoint.host), endpoint.port, interactive),
+                        first_hop(unbracket(&endpoint.host), endpoint.port, udp),
                     )
                     .await?
                     .map_err(|_| NETWORK)?,
@@ -1060,16 +957,17 @@ impl Manager {
             attempt.sessions.push(Arc::new(session));
             let session =
                 Arc::get_mut(attempt.sessions.last_mut().ok_or(NETWORK)?).ok_or(NETWORK)?;
-            self.authenticate(
-                session,
-                tunnel,
-                endpoint,
-                &hop,
-                credentials,
-                &attempt.cancel,
-                interactive,
-            )
-            .await?;
+            attempt.silent_login &= self
+                .authenticate(
+                    session,
+                    tunnel,
+                    endpoint,
+                    &hop,
+                    credentials,
+                    &attempt.cancel,
+                    interactive,
+                )
+                .await?;
         }
         Ok(())
     }
@@ -1083,16 +981,16 @@ impl Manager {
         credentials: &Credentials,
         cancel: &CancellationToken,
         interactive: bool,
-    ) -> std::result::Result<(), Problem> {
+    ) -> std::result::Result<bool, Problem> {
         if timed(session.authenticate_none(&endpoint.user))
             .await??
             .success()
         {
-            return Ok(());
+            return Ok(true);
         }
         let identity = serde_json::to_string(endpoint).map_err(|_| AUTH)?;
         let known = credentials.lock().await.get(&identity).cloned();
-        let success = if endpoint.auth == "password" {
+        let (success, silent) = if endpoint.auth == "password" {
             let secret = match known {
                 Some(Credential::Password(secret)) => secret,
                 _ if !interactive => return Err(NEEDS_USER),
@@ -1107,12 +1005,12 @@ impl Manager {
                     secret
                 }
             };
-            timed(session.authenticate_password(&endpoint.user, secret.as_str()))
-                .await??
-                .success()
+            let result =
+                timed(session.authenticate_password(&endpoint.user, secret.as_str())).await??;
+            (result.success(), false)
         } else if endpoint.auth == "key" {
-            let key = match known {
-                Some(Credential::Key(key)) => key,
+            let (key, silent) = match known {
+                Some(Credential::Key { key, silent }) => (key, silent),
                 _ => {
                     let path = expand_key_path(&endpoint.key);
                     let encoded = Zeroizing::new(
@@ -1121,8 +1019,8 @@ impl Manager {
                             .map_err(|_| KEY_FILE)?,
                     );
                     let first = keys::decode_secret_key(&encoded, None);
-                    let key = match first {
-                        Ok(key) => key,
+                    let (key, silent) = match first {
+                        Ok(key) => (key, true),
                         Err(error) if encrypted_key(&error, &encoded) => {
                             if !interactive {
                                 return Err(NEEDS_USER);
@@ -1130,34 +1028,38 @@ impl Manager {
                             let passphrase = self
                                 .credential("passphrase", tunnel, endpoint, hop, cancel)
                                 .await?;
-                            tokio::task::spawn_blocking(move || {
+                            let key = tokio::task::spawn_blocking(move || {
                                 keys::decode_secret_key(&encoded, Some(&passphrase))
                             })
                             .await
                             .map_err(|_| KEY_FILE)?
-                            .map_err(|_| KEY_FILE)?
+                            .map_err(|_| KEY_FILE)?;
+                            (key, false)
                         }
                         Err(_) => return Err(KEY_FILE),
                     };
                     let key = Arc::new(key);
-                    credentials
-                        .lock()
-                        .await
-                        .insert(identity.clone(), Credential::Key(key.clone()));
-                    key
+                    credentials.lock().await.insert(
+                        identity.clone(),
+                        Credential::Key {
+                            key: key.clone(),
+                            silent,
+                        },
+                    );
+                    (key, silent)
                 }
             };
             let hash = timed(session.best_supported_rsa_hash()).await??.flatten();
-            timed(session.authenticate_publickey(
+            let result = timed(session.authenticate_publickey(
                 &endpoint.user,
                 keys::key::PrivateKeyWithHashAlg::new(key, hash),
             ))
-            .await??
-            .success()
+            .await??;
+            (result.success(), silent)
         } else {
-            timed(agent_auth(session, &endpoint.user)).await??
+            (timed(agent_auth(session, &endpoint.user)).await??, true)
         };
-        if success { Ok(()) } else { Err(AUTH) }
+        if success { Ok(silent) } else { Err(AUTH) }
     }
 }
 fn valid_answer(kind: &str, value: &Answer) -> bool {
@@ -1296,7 +1198,7 @@ fn bind_problem(_: io::Error) -> Problem {
 #[derive(Clone)]
 enum Credential {
     Password(Zeroizing<String>),
-    Key(Arc<PrivateKey>),
+    Key { key: Arc<PrivateKey>, silent: bool },
 }
 /// Secrets entered for one tunnel, shared by all of its connections and kept in memory only.
 type Credentials = Arc<Mutex<HashMap<String, Credential>>>;
@@ -1372,9 +1274,10 @@ impl AsyncWrite for CancelIo {
 struct Attempt {
     cancel: CancellationToken,
     sessions: Vec<Arc<client::Handle<Handler>>>,
-    listener: Option<TcpListener>,
+    watchers: JoinSet<()>,
     copies: JoinSet<()>,
     started: bool,
+    silent_login: bool,
     failure: Arc<StdMutex<Option<Problem>>>,
 }
 impl Attempt {
@@ -1382,15 +1285,16 @@ impl Attempt {
         Self {
             cancel,
             sessions: vec![],
-            listener: None,
+            watchers: JoinSet::new(),
             copies: JoinSet::new(),
             started: false,
+            silent_login: true,
             failure: Arc::new(StdMutex::new(None)),
         }
     }
     async fn cleanup(&mut self) {
-        self.listener.take();
         self.cancel.cancel();
+        self.watchers.shutdown().await;
         self.copies.abort_all();
         while self.copies.join_next().await.is_some() {}
         while let Some(session) = self.sessions.pop() {
@@ -1437,10 +1341,11 @@ async fn connecting<T>(
 }
 /// What a connection is for.
 enum Purpose {
-    /// The tunnel itself: it reports progress and may ask the user.
+    /// The initial connection may ask the user. A replacement must authenticate silently.
     Tunnel {
         remote: mpsc::Sender<RemoteChannel>,
         expected: Arc<StdMutex<Option<RemoteRoute>>>,
+        interactive: bool,
     },
     /// The separate UDP connection: silent, never asks, small send buffer.
     Udp,
@@ -1450,8 +1355,8 @@ enum Purpose {
 /// add delay there. Tuned on the stand.
 const UDP_SEND_BUFFER: u32 = 256 * 1024;
 
-async fn first_hop(host: &str, port: u16, interactive: bool) -> io::Result<TcpStream> {
-    if interactive {
+async fn first_hop(host: &str, port: u16, udp: bool) -> io::Result<TcpStream> {
+    if !udp {
         return TcpStream::connect((host, port)).await;
     }
     let mut last = io::Error::from(io::ErrorKind::NotFound);
@@ -1890,11 +1795,8 @@ mod tests {
         assert!(!directory.path().join("hosts.json").exists());
     }
     #[tokio::test]
-    async fn cleanup_releases_listener_and_copy_tasks() {
+    async fn cleanup_aborts_copy_tasks() {
         let mut attempt = Attempt::new(CancellationToken::new());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        attempt.listener = Some(listener);
         let (send, receive) = oneshot::channel::<()>();
         attempt.copies.spawn(async move {
             let _send = send;
@@ -1902,7 +1804,6 @@ mod tests {
         });
         attempt.cleanup().await;
         assert!(receive.await.is_err());
-        assert!(TcpListener::bind(address).await.is_ok());
         assert!(attempt.copies.is_empty());
     }
     #[tokio::test]

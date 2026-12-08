@@ -58,7 +58,10 @@ pub fn run(
     eframe::run_native(
         "КРОТ",
         native_options(),
-        Box::new(move |cc| Ok(build(store, client, runtime, no_splash, true, &cc.egui_ctx))),
+        Box::new(move |cc| {
+            fit_initial_window(&cc.egui_ctx);
+            Ok(build(store, client, runtime, no_splash, true, &cc.egui_ctx))
+        }),
     )
     .map_err(|error| anyhow::anyhow!("Не удалось открыть окно КРОТа: {error}"))
 }
@@ -105,6 +108,7 @@ pub fn show_error(message: String) -> anyhow::Result<()> {
         "КРОТ — ошибка запуска",
         native_options(),
         Box::new(move |cc| {
+            fit_initial_window(&cc.egui_ctx);
             configure(&cc.egui_ctx, "dark");
             Ok(Box::new(ErrorWindow(message)))
         }),
@@ -112,14 +116,53 @@ pub fn show_error(message: String) -> anyhow::Result<()> {
     .map_err(|error| anyhow::anyhow!("Не удалось показать ошибку запуска: {error}"))
 }
 
+const DEFAULT_WINDOW_SIZE: egui::Vec2 = egui::vec2(1280.0, 720.0);
+const MIN_WINDOW_SIZE: egui::Vec2 = egui::vec2(700.0, 500.0);
+const WINDOW_ASPECT: egui::Vec2 = egui::vec2(16.0, 9.0);
+
 pub(crate) fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(crate::icons::app_icon())
-            .with_inner_size([1000.0, 800.0])
-            .with_min_inner_size([700.0, 500.0]),
+            .with_inner_size(DEFAULT_WINDOW_SIZE)
+            .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()
     }
+}
+
+/// The monitor and frame measurements from egui are already scaled to logical points.
+pub(crate) fn fit_initial_window(ctx: &egui::Context) {
+    let target = ctx.input(|input| {
+        let viewport = input.viewport();
+        if viewport.maximized == Some(true) || viewport.fullscreen == Some(true) {
+            return None;
+        }
+        let inner = viewport.inner_rect?.size();
+        let frame = viewport
+            .outer_rect
+            .map_or(egui::Vec2::ZERO, |outer| outer.size() - inner);
+        let target = fitted_window_size(viewport.monitor_size?, frame)?;
+        ((target - inner).abs().max_elem() >= 1.0).then_some(target)
+    });
+    if let Some(target) = target {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+    }
+}
+
+fn fitted_window_size(monitor: egui::Vec2, frame: egui::Vec2) -> Option<egui::Vec2> {
+    // Let the platform's initial clamp stand if the monitor cannot fit the minimum at all.
+    if monitor.x < MIN_WINDOW_SIZE.x || monitor.y < MIN_WINDOW_SIZE.y {
+        return None;
+    }
+    // The frame may not be reported before the first paint. Leave space for it and for
+    // a desktop panel, since the viewport reports the whole monitor, including panels.
+    let decorations = frame.max(egui::vec2(16.0, 32.0));
+    let desktop_panel = egui::vec2(0.0, 40.0);
+    let available = (monitor - decorations - desktop_panel)
+        .max(MIN_WINDOW_SIZE)
+        .min(DEFAULT_WINDOW_SIZE);
+    let steps = (available / WINDOW_ASPECT).min_elem().floor();
+    Some((WINDOW_ASPECT * steps).max(MIN_WINDOW_SIZE))
 }
 
 /// Смысловой цвет интерфейса; конкретный цвет выбирает `tone` по теме.
@@ -422,6 +465,8 @@ pub(crate) struct Desktop {
     selected: Option<String>,
     view: View,
     selected_app: Option<String>,
+    reveal_tunnel_selection: bool,
+    reveal_app_selection: bool,
     busy_apps: HashSet<String>,
     fetching_components: bool,
     divert_auto_tried: bool,
@@ -881,6 +926,8 @@ impl Desktop {
             selected: None,
             view: View::Tunnels,
             selected_app: None,
+            reveal_tunnel_selection: false,
+            reveal_app_selection: false,
             busy_apps: HashSet::new(),
             fetching_components: false,
             divert_auto_tried: false,
@@ -1061,19 +1108,17 @@ impl Desktop {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                             }
-                            if self.selected.as_ref().is_none_or(|id| {
-                                !snapshot.config.tunnels.iter().any(|t| &t.id == id)
-                            }) {
-                                self.selected =
-                                    snapshot.config.tunnels.first().map(|t| t.id.clone());
-                            }
-                            if self
+                            let choose_tunnel = self.selected.as_ref().is_none_or(|id| {
+                                !snapshot
+                                    .config
+                                    .tunnels
+                                    .iter()
+                                    .any(|tunnel| &tunnel.id == id)
+                            });
+                            let choose_app = self
                                 .selected_app
                                 .as_ref()
-                                .is_none_or(|id| !snapshot.apps.iter().any(|rule| &rule.id == id))
-                            {
-                                self.selected_app = snapshot.apps.first().map(|r| r.id.clone());
-                            }
+                                .is_none_or(|id| !snapshot.apps.iter().any(|rule| &rule.id == id));
                             self.deferred.retain(|id| {
                                 snapshot.prompts.values().any(|prompt| &prompt.id == id)
                             });
@@ -1101,6 +1146,12 @@ impl Desktop {
                             }
                             self.card_rates.record(&snapshot, Instant::now());
                             self.snapshot = Some(*snapshot);
+                            if choose_tunnel {
+                                self.move_selection(0);
+                            }
+                            if choose_app {
+                                self.move_app_selection(0);
+                            }
                         }
                         Err(error) => {
                             self.card_rates.clear();
@@ -1172,10 +1223,18 @@ impl Desktop {
                             match operation {
                                 Operation::SaveForm(id) => {
                                     self.selected = Some(id);
+                                    if self.selected_tunnel().is_none() {
+                                        self.filter = Group::All;
+                                    }
+                                    self.reveal_tunnel_selection = true;
                                     self.dialog = None;
                                 }
                                 Operation::SaveApp(id) => {
                                     self.selected_app = Some(id);
+                                    if self.selected_app().is_none() {
+                                        self.app_filter = Group::All;
+                                    }
+                                    self.reveal_app_selection = true;
                                     self.dialog = None;
                                 }
                                 Operation::Delete => {
@@ -1263,6 +1322,15 @@ impl Desktop {
             .is_some_and(|snapshot| snapshot.config.settings.motion)
             .then(|| self.started.elapsed().as_millis())
     }
+    fn tunnel_in_filter(&self, tunnel: &Tunnel) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            in_filter(
+                snapshot.config.tunnels.len(),
+                self.filter,
+                Self::tunnel_group(self.state(tunnel)),
+            )
+        })
+    }
     fn selected_tunnel(&self) -> Option<Tunnel> {
         self.snapshot
             .as_ref()?
@@ -1270,6 +1338,7 @@ impl Desktop {
             .tunnels
             .iter()
             .find(|tunnel| Some(&tunnel.id) == self.selected.as_ref())
+            .filter(|tunnel| self.tunnel_in_filter(tunnel))
             .cloned()
     }
     fn toggle(&mut self, ctx: &egui::Context, tunnel: &Tunnel) {
@@ -1428,29 +1497,14 @@ impl Desktop {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let tunnels = &snapshot.config.tunnels;
-        // Only the rows the list shows: a hidden tunnel must not be selected or toggled.
-        let shown: Vec<&str> = tunnels
+        let rows = snapshot
+            .config
+            .tunnels
             .iter()
-            .filter(|tunnel| {
-                self.selected.as_ref() == Some(&tunnel.id)
-                    || in_filter(
-                        tunnels.len(),
-                        self.filter,
-                        Self::tunnel_group(self.state(tunnel)),
-                    )
-            })
-            .map(|tunnel| tunnel.id.as_str())
-            .collect();
-        if shown.is_empty() {
-            return;
-        }
-        let index = shown
-            .iter()
-            .position(|id| Some(*id) == self.selected.as_deref())
-            .unwrap_or(0);
-        let next = index.saturating_add_signed(delta).min(shown.len() - 1);
-        self.selected = Some(shown[next].to_owned());
+            .map(|tunnel| (tunnel.id.as_str(), self.tunnel_in_filter(tunnel)));
+        let selected = move_in_filtered_list(rows, self.selected.as_deref(), delta);
+        self.reveal_tunnel_selection |= self.selected != selected;
+        self.selected = selected;
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if self.confirm.is_some() || self.dialog.is_some() || self.update.is_some() {
@@ -1537,21 +1591,38 @@ impl Desktop {
                     .inner_margin(egui::Margin::symmetric(20, 10)),
             )
             .show(ctx, |ui| {
-                let mut narrow = true;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    style::mole(ui, 2.0, style::Pose::default(), &pal);
-                    ui.label(
-                        RichText::new("КРОТ / ДИСПЕТЧЕРСКАЯ")
+                    let tabs = [(View::Tunnels, "1 Туннели"), (View::Apps, "2 Приложения")];
+                    let title = |label| {
+                        RichText::new(label)
                             .family(style::bold())
                             .size(18.0)
-                            .color(pal.ink),
-                    );
+                            .color(pal.ink)
+                    };
+                    style::mole(ui, 2.0, style::Pose::default(), &pal);
+                    let long_title = title("КРОТ / ДИСПЕТЧЕРСКАЯ");
+                    let tabs_width = tabs
+                        .iter()
+                        .map(|&(_, label)| {
+                            header_button_width(ui, RichText::new(label).family(style::bold()))
+                        })
+                        .sum::<f32>();
+                    let min_width =
+                        header_text_width(ui, long_title.clone(), egui::TextStyle::Body)
+                            + tabs_width
+                            + header_actions_width(ui, HEADER_KEYS)
+                            + 8.0
+                            + 4.0 * ui.spacing().item_spacing.x;
+                    if ui.available_width() >= min_width {
+                        ui.label(long_title);
+                    } else {
+                        ui.label(title("КРОТ"))
+                            .on_hover_text("КРОТ / ДИСПЕТЧЕРСКАЯ");
+                    }
                     ui.add_space(8.0);
-                    for (view, label) in
-                        [(View::Tunnels, "1 Туннели"), (View::Apps, "2 Приложения")]
-                    {
+                    for (view, label) in tabs {
                         if ui
                             .add(style::choice(label, self.view == view, &pal))
                             .clicked()
@@ -1559,22 +1630,10 @@ impl Desktop {
                             self.view = view;
                         }
                     }
-                    let actions_id = header_actions_id();
-                    let need = ctx
-                        .data(|data| data.get_temp::<f32>(actions_id))
-                        .unwrap_or(0.0);
-                    if ui.available_width() >= need {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.header_actions(ui, ctx, &pal);
-                        });
-                        narrow = false;
-                    }
-                });
-                if narrow {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.header_actions(ui, ctx, &pal);
                     });
-                }
+                });
             });
         self.summary(ctx, &pal);
         if !self.error.is_empty() {
@@ -1627,7 +1686,11 @@ impl Desktop {
                                 ui.set_width(ui.available_width());
                                 self.detail(ui, ctx, &tunnel, &pal);
                             });
-                        } else {
+                        } else if self
+                            .snapshot
+                            .as_ref()
+                            .is_none_or(|snapshot| snapshot.config.tunnels.is_empty())
+                        {
                             style::card(&pal).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 style::caps(ui, "На участке", pal.dim);
@@ -1648,16 +1711,22 @@ impl Desktop {
     }
     /// Header actions from the right edge: version, then Q, ?, S and N.
     fn header_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Pal) {
-        ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
-        ui.spacing_mut().item_spacing.x = 6.0;
+        let apps = self.view == View::Apps;
+        let labels = [
+            "Q Выход",
+            "? Справка",
+            "S Настройки",
+            if apps {
+                "N Новое правило"
+            } else {
+                "N Новый туннель"
+            },
+        ];
+        let compact = ui.available_width() < header_actions_width(ui, labels);
         let version_response = ui
             .add_enabled(
                 self.dialog.is_none() && self.confirm.is_none() && self.update.is_none(),
-                egui::Link::new(
-                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                        .monospace()
-                        .color(pal.dim),
-                ),
+                egui::Link::new(RichText::new(HEADER_VERSION).monospace().color(pal.dim)),
             )
             .on_hover_text("О программе");
         if version_response.clicked() {
@@ -1669,49 +1738,34 @@ impl Desktop {
             });
             self.dialog = Some(Dialog::About);
         }
-        if ui.add(style::secondary("Q Выход", pal)).clicked() {
+        let button = |ui: &mut egui::Ui, enabled, index: usize| {
+            let full = labels[index];
+            let label = if compact { HEADER_KEYS[index] } else { full };
+            let response = ui.add_enabled(enabled, style::secondary(label, pal));
+            if compact {
+                response
+                    .on_hover_text(full)
+                    .on_disabled_hover_text(full)
+                    .clicked()
+            } else {
+                response.clicked()
+            }
+        };
+        if button(ui, true, 0) {
             self.request_exit();
         }
-        if ui.add(style::secondary("? Справка", pal)).clicked() {
+        if button(ui, true, 1) {
             self.dialog = Some(Dialog::Help);
         }
-        if ui
-            .add_enabled(
-                self.snapshot.is_some(),
-                style::secondary("S Настройки", pal),
-            )
-            .clicked()
-        {
+        if button(ui, self.snapshot.is_some(), 2) {
             self.open_settings(ctx);
         }
-        let apps = self.view == View::Apps;
-        if ui
-            .add_enabled(
-                self.snapshot.is_some(),
-                style::secondary(
-                    if apps {
-                        "N Новое правило"
-                    } else {
-                        "N Новый туннель"
-                    },
-                    pal,
-                ),
-            )
-            .clicked()
-        {
+        if button(ui, self.snapshot.is_some(), 3) {
             self.dialog = Some(if apps {
                 Dialog::AppForm(Box::new(AppForm::new(None)))
             } else {
                 Dialog::Form(Box::new(TunnelForm::new(None)))
             });
-        }
-        // The first pass only measures; layout settles before anything is shown or clicked.
-        let width = ui.min_rect().width() + 12.0;
-        let id = header_actions_id();
-        let known = ctx.data(|data| data.get_temp::<f32>(id));
-        if known.is_none_or(|known| (known - width).abs() > 0.5) {
-            ctx.data_mut(|data| data.insert_temp(id, width));
-            ctx.request_discard("header actions measured");
         }
     }
     /// The line under the header: state lights, «РАБОТАЮТ N ИЗ M» and, for long lists, filters.
@@ -1817,43 +1871,19 @@ impl Desktop {
                     }
                 });
             });
-        // A selection the new filter hides moves to the first row of the filter; with none
-        // it stays, and its row with it.
         if refiltered {
             if apps {
-                let hidden = self.selected_app().is_some_and(|rule| {
-                    let rules = self
-                        .snapshot
-                        .as_ref()
-                        .map_or(0, |snapshot| snapshot.apps.len());
-                    !in_filter(
-                        rules,
-                        self.app_filter,
-                        Self::app_group(&rule, self.app_state(&rule)),
-                    )
-                });
-                if hidden {
-                    let kept = self.selected_app.take();
+                if self.selected_app().is_none() {
+                    self.selected_app = None;
                     self.move_app_selection(0);
-                    self.selected_app = self.selected_app.take().or(kept);
                 }
+                self.reveal_app_selection = true;
             } else {
-                let hidden = self.selected_tunnel().is_some_and(|tunnel| {
-                    let tunnels = self
-                        .snapshot
-                        .as_ref()
-                        .map_or(0, |snapshot| snapshot.config.tunnels.len());
-                    !in_filter(
-                        tunnels,
-                        self.filter,
-                        Self::tunnel_group(self.state(&tunnel)),
-                    )
-                });
-                if hidden {
-                    let kept = self.selected.take();
+                if self.selected_tunnel().is_none() {
+                    self.selected = None;
                     self.move_selection(0);
-                    self.selected = self.selected.take().or(kept);
                 }
+                self.reveal_tunnel_selection = true;
             }
         }
     }
@@ -1879,7 +1909,8 @@ impl Desktop {
                 running += usize::from(state == "running");
                 style::Lamp {
                     tone,
-                    selected: self.selected.as_ref() == Some(&tunnel.id),
+                    selected: self.selected.as_ref() == Some(&tunnel.id)
+                        && self.tunnel_in_filter(tunnel),
                     name: format!("{}: {label}", tunnel.name),
                     group: Self::tunnel_group(state),
                 }
@@ -1888,11 +1919,13 @@ impl Desktop {
         (lamps, running)
     }
     fn tunnel_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Pal) {
-        let tunnels = self
+        let mut tunnels = self
             .snapshot
             .as_ref()
             .map(|snapshot| snapshot.config.tunnels.clone())
             .unwrap_or_default();
+        let has_tunnels = !tunnels.is_empty();
+        tunnels.retain(|tunnel| self.tunnel_in_filter(tunnel));
         style::caps(ui, "Мои туннели", pal.dim);
         ui.add_space(6.0);
         egui::ScrollArea::vertical()
@@ -1900,6 +1933,10 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 if tunnels.is_empty() {
+                    if has_tunnels {
+                        ui.label(RichText::new("Нет туннелей в этой группе.").color(pal.dim));
+                        return;
+                    }
                     ui.add_space(16.0);
                     style::mole(ui, 3.0, style::Pose::default(), pal);
                     ui.add_space(8.0);
@@ -1915,13 +1952,6 @@ impl Desktop {
                 for tunnel in &tunnels {
                     let state = self.state(tunnel).to_owned();
                     let selected = self.selected.as_ref() == Some(&tunnel.id);
-                    // The selected row stays while its new state is outside the filter: keys
-                    // act on the selection, which must be a row the list shows.
-                    if !selected
-                        && !in_filter(tunnels.len(), self.filter, Self::tunnel_group(&state))
-                    {
-                        continue;
-                    }
                     let (label, tone) = state_label(&state);
                     let color = tone_of(pal, tone);
                     let busy = self.busy_tunnels.contains(&tunnel.id);
@@ -1956,6 +1986,9 @@ impl Desktop {
                             .inner
                         },
                     );
+                    if selected && std::mem::take(&mut self.reveal_tunnel_selection) {
+                        row.response.scroll_to_me(None);
+                    }
                     if row.lever {
                         self.selected = Some(tunnel.id.clone());
                         self.toggle(ctx, tunnel);
@@ -2317,8 +2350,9 @@ impl Desktop {
     }
     fn dialog_view(&mut self, ctx: &egui::Context) -> Option<KeyTarget> {
         let mut dialog = self.dialog.take()?;
-        let max_height = (ctx.content_rect().height() - 140.0).max(180.0);
-        let width = (ctx.content_rect().width() - 90.0).min(660.0);
+        let window = ctx.content_rect();
+        let max_height = (window.height() - 140.0).max(180.0);
+        let log_size = (window.size() - egui::Vec2::splat(70.0)).max(egui::Vec2::ZERO);
         let mut action = DialogAction::None;
         let pal = style::pal(ctx);
         let strip = match &dialog {
@@ -2326,8 +2360,9 @@ impl Desktop {
             _ => pal.accent,
         };
         let width = match &dialog {
-            Dialog::Help | Dialog::Logs(_) => (ctx.content_rect().width() - 70.0).min(940.0),
-            _ => width,
+            Dialog::Logs(_) => log_size.x,
+            Dialog::Help => (window.width() - 70.0).min(940.0),
+            _ => (window.width() - 90.0).min(660.0),
         };
         let response = style::modal(ctx, "dialog", strip, |ui| {
             ui.set_width(width);
@@ -2350,6 +2385,7 @@ impl Desktop {
                     action = prompt_view(ui, ctx, prompt, max_height, &pal);
                 }
                 Dialog::Logs(id) => {
+                    ui.set_height(log_size.y);
                     let tunnel = self
                         .snapshot
                         .as_ref()
@@ -2366,42 +2402,45 @@ impl Desktop {
                         );
                     });
                     ui.add_space(6.0);
-                    style::well(&pal)
-                        .inner_margin(egui::Margin {
-                            left: 22,
-                            right: 12,
-                            top: 10,
-                            bottom: 10,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            egui::ScrollArea::vertical()
-                                .stick_to_bottom(true)
-                                .max_height((max_height - 90.0).max(80.0))
-                                .show(ui, |ui| {
-                                    match self
-                                        .snapshot
-                                        .as_ref()
-                                        .and_then(|snapshot| snapshot.runtimes.get(id))
-                                    {
-                                        Some(runtime) if !runtime.logs.is_empty() => {
-                                            for line in &runtime.logs {
-                                                log_line(ui, line, &pal);
-                                            }
-                                        }
-                                        _ => {
-                                            ui.label(
-                                                RichText::new("Журнал пока пуст.").color(pal.dim),
-                                            );
-                                        }
-                                    }
-                                });
-                        });
-                    ui.add_space(8.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
                         if ui.add(style::primary("Назад", &pal)).clicked() {
                             action = DialogAction::Close;
                         }
+                        ui.add_space(8.0);
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            style::well(&pal)
+                                .inner_margin(egui::Margin {
+                                    left: 22,
+                                    right: 12,
+                                    top: 10,
+                                    bottom: 10,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    egui::ScrollArea::vertical()
+                                        .stick_to_bottom(true)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            match self
+                                                .snapshot
+                                                .as_ref()
+                                                .and_then(|snapshot| snapshot.runtimes.get(id))
+                                            {
+                                                Some(runtime) if !runtime.logs.is_empty() => {
+                                                    for line in &runtime.logs {
+                                                        log_line(ui, line, &pal);
+                                                    }
+                                                }
+                                                _ => {
+                                                    ui.label(
+                                                        RichText::new("Журнал пока пуст.")
+                                                            .color(pal.dim),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                });
+                        });
                     });
                 }
                 Dialog::Help => {
@@ -3410,6 +3449,32 @@ fn in_filter(len: usize, filter: Group, group: Group) -> bool {
     len <= style::LONG_LIST || filter == Group::All || group == filter
 }
 
+/// Moves over matching rows, using a row that changed group only as the starting position.
+fn move_in_filtered_list<'a>(
+    rows: impl Iterator<Item = (&'a str, bool)>,
+    selected: Option<&str>,
+    delta: isize,
+) -> Option<String> {
+    let mut shown = Vec::new();
+    let mut position = None;
+    for (id, visible) in rows {
+        if selected == Some(id) {
+            position = Some((shown.len(), visible));
+        }
+        if visible {
+            shown.push(id);
+        }
+    }
+    let next = match position {
+        Some((index, false)) if delta > 0 => index.saturating_add_signed(delta - 1),
+        Some((index, _)) => index.saturating_add_signed(delta),
+        None => 0,
+    };
+    shown
+        .get(next.min(shown.len().saturating_sub(1)))
+        .map(|id| (*id).to_owned())
+}
+
 fn tone_of(pal: &Pal, tone: Tone) -> Color32 {
     match tone {
         Tone::Ok => pal.ok,
@@ -3424,9 +3489,37 @@ struct Row {
     lever: bool,
 }
 
-/// Temp-data key for the measured width of the header actions.
-fn header_actions_id() -> egui::Id {
-    egui::Id::new("header_actions_width")
+const HEADER_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const HEADER_KEYS: [&str; 4] = ["Q", "?", "S", "N"];
+
+fn header_text_width(ui: &egui::Ui, text: RichText, fallback: egui::TextStyle) -> f32 {
+    egui::WidgetText::from(text)
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            fallback,
+        )
+        .size()
+        .x
+}
+
+fn header_button_width(ui: &egui::Ui, text: RichText) -> f32 {
+    (header_text_width(ui, text, egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.x)
+        .max(ui.spacing().interact_size.x)
+}
+
+fn header_actions_width(ui: &egui::Ui, labels: [&str; 4]) -> f32 {
+    let buttons: f32 = labels
+        .iter()
+        .map(|label| header_button_width(ui, RichText::new(*label)))
+        .sum();
+    let version = header_text_width(
+        ui,
+        RichText::new(HEADER_VERSION).monospace(),
+        egui::TextStyle::Body,
+    );
+    buttons + version + 5.0 * ui.spacing().item_spacing.x
 }
 
 /// A list card: side strip, mode badge, name, route, state and the lever on the right.
@@ -4059,7 +4152,7 @@ fn endpoint_view(
                 }
                 _ => {}
             }
-            ui.add_enabled_ui(endpoint.auth == "key", |ui| {
+            if endpoint.auth == "key" {
                 ui.label(
                     RichText::new("Файл приватного ключа")
                         .size(13.0)
@@ -4076,7 +4169,7 @@ fn endpoint_view(
                         );
                     });
                 });
-            });
+            }
         });
     });
     browse
@@ -4098,6 +4191,7 @@ fn form_view(ui: &mut egui::Ui, form: &mut TunnelForm, max_height: f32) -> Dialo
             .id_salt("form_scroll")
             .max_height(content_height)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
                 field(ui, "Название туннеля", &mut form.draft.name);
                 ui.add_space(4.0);
                 ui.label(RichText::new("Тип туннеля").size(13.0).color(pal.dim));
@@ -4151,6 +4245,8 @@ fn form_view(ui: &mut egui::Ui, form: &mut TunnelForm, max_height: f32) -> Dialo
                     let mut jumps_changed = false;
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut form.draft.reconnect, "Восстанавливать после разрыва");
+                        ui.checkbox(&mut form.draft.rotate_session, "Ротация")
+                            .on_hover_text("Переподключать при ухудшении связи или после 12 часов работы");
                         jumps_changed = ui
                             .checkbox(&mut form.draft.jumps_enabled, "Подключаться через jump-хосты")
                             .changed();
@@ -4282,6 +4378,7 @@ mod tests {
             target: "db.internal".into(),
             target_port: 5432,
             reconnect: true,
+            rotate_session: true,
             enabled: true,
             jumps_enabled: false,
             jumps: Vec::new(),
@@ -4337,6 +4434,92 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn header_actions_and_tabs_stay_on_one_row_at_supported_widths() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.initialized = true;
+        app.snapshot = Some(snapshot());
+
+        for view in [View::Tunnels, View::Apps] {
+            app.view = view;
+            for (width, compact) in [
+                (700.0, true),
+                (715.0, true),
+                (750.0, true),
+                (1000.0, true),
+                (1280.0, false),
+                (1920.0, false),
+                (700.0, true),
+            ] {
+                render(&mut app, &ctx, [width, 500.0]);
+                let output = render(&mut app, &ctx, [width, 500.0]);
+                let tab = text_rect(&output, "1 Туннели").unwrap();
+                let actions = if compact {
+                    ["N", "S", "?", "Q"]
+                } else {
+                    [
+                        if view == View::Tunnels {
+                            "N Новый туннель"
+                        } else {
+                            "N Новое правило"
+                        },
+                        "S Настройки",
+                        "? Справка",
+                        "Q Выход",
+                    ]
+                };
+                for label in ["2 Приложения", concat!("v", env!("CARGO_PKG_VERSION"))]
+                    .into_iter()
+                    .chain(actions)
+                {
+                    let rect = text_rect(&output, label)
+                        .unwrap_or_else(|| panic!("Missing {label} at {width}"));
+                    assert!(
+                        (rect.center().y - tab.center().y).abs() < 3.0,
+                        "{label} at {width}: {rect:?}"
+                    );
+                    assert!(
+                        rect.left() >= tab.right() && rect.right() <= width - 18.0,
+                        "{label} at {width}: {rect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_header_buttons_open_the_same_actions_by_click() {
+        for (view, key) in [
+            (View::Tunnels, "N"),
+            (View::Apps, "N"),
+            (View::Tunnels, "S"),
+            (View::Tunnels, "?"),
+            (View::Tunnels, "Q"),
+        ] {
+            let ctx = egui::Context::default();
+            configure(&ctx, "dark");
+            let mut app = Desktop::new(None, true);
+            app.initialized = true;
+            app.snapshot = Some(snapshot());
+            app.view = view;
+            render(&mut app, &ctx, [700.0, 500.0]);
+            click_label(&mut app, &ctx, key);
+            assert!(
+                matches!(
+                    (view, key, &app.dialog, &app.confirm),
+                    (View::Tunnels, "N", Some(Dialog::Form(_)), None)
+                        | (View::Apps, "N", Some(Dialog::AppForm(_)), None)
+                        | (_, "S", Some(Dialog::Settings(_)), None)
+                        | (_, "?", Some(Dialog::Help), None)
+                        | (_, "Q", None, Some(Confirm::Exit))
+                ),
+                "Click did not open the action for {key}"
+            );
+        }
+    }
+
     fn input_frame(
         app: &mut Desktop,
         ctx: &egui::Context,
@@ -4396,6 +4579,8 @@ mod tests {
             .find_map(|shape| find(&shape.shape, label))
     }
     fn click_label(app: &mut Desktop, ctx: &egui::Context, label: &str) -> egui::FullOutput {
+        // Seed the previous frame used by egui for pointer hit testing.
+        render(app, ctx, [700.0, 500.0]);
         let output = render(app, ctx, [700.0, 500.0]);
         let pos = text_rect(&output, label)
             .unwrap_or_else(|| panic!("Missing {label}"))
@@ -4708,7 +4893,12 @@ mod tests {
             app.dialog = Some(Dialog::Form(Box::new(form)));
             let _ = render(&mut app, &ctx, [700.0, 900.0]);
             let output = render(&mut app, &ctx, [700.0, 900.0]);
-            let pos = text_rect(&output, "Обзор…").unwrap().center();
+            let browse = text_rect(&output, "Обзор…");
+            if auth != "key" {
+                assert!(browse.is_none(), "Key controls are hidden for {auth}");
+                continue;
+            }
+            let pos = browse.unwrap().center();
             let mut request = None;
             let _ = ctx.run(
                 egui::RawInput {
@@ -5657,6 +5847,27 @@ mod tests {
         assert_eq!(changed.answer(), Value::Bool(true));
     }
     #[test]
+    fn default_window_is_widescreen_and_adapts_to_the_monitor() {
+        let viewport = native_options().viewport;
+        assert_eq!(viewport.inner_size, Some(egui::vec2(1280.0, 720.0)));
+        assert_eq!(viewport.min_inner_size, Some(egui::vec2(700.0, 500.0)));
+
+        let frame = egui::vec2(16.0, 40.0);
+        for monitor in [egui::vec2(1366.0, 768.0), egui::vec2(1024.0, 640.0)] {
+            let size = fitted_window_size(monitor, frame).unwrap();
+            assert_eq!(size.x * 9.0, size.y * 16.0);
+            assert!(size.x >= 700.0 && size.y >= 500.0);
+            assert!(size.x + frame.x <= monitor.x);
+            assert!(size.y + frame.y + 40.0 <= monitor.y);
+        }
+        assert_eq!(
+            fitted_window_size(egui::vec2(800.0, 600.0), frame),
+            Some(egui::vec2(784.0, 500.0))
+        );
+        assert_eq!(fitted_window_size(egui::vec2(640.0, 360.0), frame), None);
+    }
+
+    #[test]
     fn traffic_cards_show_rates_and_keep_udp_diagnostics_in_tooltips() {
         use crate::{
             apps::AppRule,
@@ -5778,7 +5989,7 @@ mod tests {
 
     #[test]
     fn default_window_shows_last_form_row_and_buttons_without_scrolling() {
-        let size = native_options().viewport.inner_size.unwrap();
+        let size = fitted_window_size(egui::vec2(1366.0, 768.0), egui::vec2(16.0, 40.0)).unwrap();
         for editing in [false, true] {
             let ctx = egui::Context::default();
             configure(&ctx, "dark");
@@ -5792,8 +6003,13 @@ mod tests {
                 render(&mut app, &ctx, size.into());
             }
             let output = render(&mut app, &ctx, size.into());
-            for label in ["Подключаться через jump-хосты", "Отмена", "Сохранить"]
-            {
+            for label in [
+                "Восстанавливать после разрыва",
+                "Ротация",
+                "Подключаться через jump-хосты",
+                "Отмена",
+                "Сохранить",
+            ] {
                 let rect = text_rect(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
                 assert!(
                     output.shapes.iter().any(|shape| {
@@ -5806,6 +6022,55 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn journal_fills_the_window_and_resizes_after_opening_with_l() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.snapshot = Some(snapshot());
+        app.selected = Some("native-tunnel".into());
+        app.initialized = true;
+        key_frame(&mut app, &ctx, Key::L);
+        assert!(matches!(app.dialog, Some(Dialog::Logs(_))));
+
+        for size in [
+            [700.0, 500.0],
+            [1920.0, 1080.0],
+            [840.0, 960.0],
+            [700.0, 500.0],
+        ] {
+            for log in [vec![], vec!["Длинная запись журнала ".repeat(200)]] {
+                app.snapshot
+                    .as_mut()
+                    .unwrap()
+                    .runtimes
+                    .get_mut("native-tunnel")
+                    .unwrap()
+                    .logs = log.into();
+                render(&mut app, &ctx, size);
+                let output = render(&mut app, &ctx, size);
+                let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+                let dialog = egui::AreaState::load(&ctx, egui::Id::new("dialog"))
+                    .unwrap()
+                    .rect();
+                assert!(
+                    window.contains_rect(dialog),
+                    "{dialog:?} does not fit {size:?}"
+                );
+                assert!(
+                    window.width() - dialog.width() < 60.0,
+                    "{dialog:?} at {size:?}"
+                );
+                assert!(
+                    window.height() - dialog.height() < 60.0,
+                    "{dialog:?} at {size:?}"
+                );
+                let back = text_rect(&output, "Назад").expect("The close button stays visible");
+                assert!(window.contains_rect(back));
+            }
+        }
+    }
+
     #[test]
     fn native_views_render_headlessly_at_minimum_window_size() {
         let ctx = egui::Context::default();
@@ -6413,6 +6678,141 @@ mod tests {
             .insert("t11".into(), pending("t11", "p11", "password"));
         snapshot
     }
+    fn lists_with_filterable_rows() -> Snapshot {
+        let mut snapshot = long_list();
+        snapshot.apps = (0..10)
+            .map(|index| crate::apps::AppRule {
+                id: format!("a{index}"),
+                name: format!("правило {index}"),
+                tunnel_id: "t0".into(),
+                enabled: index < 4,
+                ..Default::default()
+            })
+            .collect();
+        snapshot.app_runtimes = (0..10)
+            .map(|index| {
+                (
+                    format!("a{index}"),
+                    crate::apps::AppRuntime {
+                        state: if index < 2 { "running" } else { "unavailable" }.into(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        snapshot
+    }
+
+    #[test]
+    fn empty_filters_hide_previous_selection_across_polls_and_tabs() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.initialized = true;
+        let mut snapshot = lists_with_filterable_rows();
+        snapshot.config.tunnels.truncate(10);
+        snapshot.runtimes.clear();
+        snapshot.prompts.clear();
+        snapshot
+            .apps
+            .iter_mut()
+            .for_each(|rule| rule.enabled = false);
+        snapshot
+            .app_runtimes
+            .values_mut()
+            .for_each(|runtime| runtime.state = "unavailable".into());
+        app.snapshot = Some(snapshot.clone());
+        app.selected = Some("t4".into());
+        app.selected_app = Some("a4".into());
+
+        let output = click_label(&mut app, &ctx, "Работают · 0");
+        assert!(text_rect(&output, "туннель 4").is_none());
+        assert!(text_rect(&output, "Нет туннелей в этой группе.").is_some());
+        assert!(app.selected_tunnel().is_none());
+        app.tx
+            .send(Event::Snapshot(Ok(Box::new(snapshot.clone()))))
+            .unwrap();
+        key_frame(&mut app, &ctx, Key::ArrowDown);
+        key_frame(&mut app, &ctx, Key::Delete);
+        assert!(
+            app.confirm.is_none(),
+            "Клавиши не действуют на скрытый туннель"
+        );
+
+        key_frame(&mut app, &ctx, Key::Num2);
+        let output = click_label(&mut app, &ctx, "Без туннеля · 0");
+        assert!(text_rect(&output, "правило 4").is_none());
+        assert!(text_rect(&output, "Нет правил в этой группе.").is_some());
+        assert!(app.selected_app().is_none());
+        app.tx
+            .send(Event::Snapshot(Ok(Box::new(snapshot))))
+            .unwrap();
+        key_frame(&mut app, &ctx, Key::ArrowUp);
+        key_frame(&mut app, &ctx, Key::Delete);
+        assert!(
+            app.confirm.is_none(),
+            "Клавиши не действуют на скрытое правило"
+        );
+        assert_eq!(
+            (app.filter, app.app_filter),
+            (Group::Live, Group::Attention)
+        );
+
+        key_frame(&mut app, &ctx, Key::Num1);
+        click_label(&mut app, &ctx, "Выключены · 10");
+        assert_eq!(app.selected.as_deref(), Some("t0"));
+        key_frame(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(app.selected.as_deref(), Some("t1"));
+        assert_eq!(app.app_filter, Group::Attention);
+    }
+
+    #[test]
+    fn filtered_row_counts_match_the_buttons_on_both_tabs() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.initialized = true;
+        app.snapshot = Some(lists_with_filterable_rows());
+        app.deferred.insert("p11".into());
+        app.selected = Some("t4".into());
+        app.selected_app = Some("a4".into());
+
+        for (button, expected) in [
+            ("Работают · 6", &[0, 2, 4, 6, 8, 10][..]),
+            ("Ждут · 1", &[11][..]),
+            ("Выключены · 5", &[1, 3, 5, 7, 9][..]),
+            ("Все · 12", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..]),
+        ] {
+            click_label(&mut app, &ctx, button);
+            let output = render(&mut app, &ctx, [1000.0, 1500.0]);
+            for index in 0..12 {
+                assert_eq!(
+                    text_rect(&output, &format!("туннель {index}")).is_some(),
+                    expected.contains(&index),
+                    "{button}, туннель {index}",
+                );
+            }
+        }
+
+        key_frame(&mut app, &ctx, Key::Num2);
+        for (button, expected) in [
+            ("Через туннель · 2", &[0, 1][..]),
+            ("Без туннеля · 2", &[2, 3][..]),
+            ("Выключены · 6", &[4, 5, 6, 7, 8, 9][..]),
+            ("Все · 10", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..]),
+        ] {
+            click_label(&mut app, &ctx, button);
+            let output = render(&mut app, &ctx, [1000.0, 1500.0]);
+            for index in 0..10 {
+                assert_eq!(
+                    text_rect(&output, &format!("правило {index}")).is_some(),
+                    expected.contains(&index),
+                    "{button}, правило {index}",
+                );
+            }
+        }
+    }
+
     #[test]
     fn arrows_and_filter_change_never_select_a_hidden_tunnel() {
         let ctx = egui::Context::default();
@@ -6450,14 +6850,17 @@ mod tests {
         app.filter = Group::Live;
         app.selected = Some("t4".into());
         let shows = |output: &egui::FullOutput, label: &str| text_rect(output, label).is_some();
-        // The selected tunnel stops: it is outside the «Работают» filter now, but its row
-        // and the selection stay, so keys act neither on a hidden row nor on another one.
+        // When the selected tunnel stops, only its position survives for arrow navigation.
+        // Its row, detail card and shortcuts are hidden by the active filter.
         let mut next = long_list();
         next.runtimes.get_mut("t4").unwrap().state = "stopped".into();
         app.tx.send(Event::Snapshot(Ok(Box::new(next)))).unwrap();
         app.drain(&ctx);
         assert_eq!(app.selected.as_deref(), Some("t4"));
-        assert!(shows(&render(&mut app, &ctx, [900.0, 700.0]), "туннель 4"));
+        assert!(app.selected_tunnel().is_none());
+        assert!(!shows(&render(&mut app, &ctx, [900.0, 700.0]), "туннель 4"));
+        key_frame(&mut app, &ctx, Key::Delete);
+        assert!(app.confirm.is_none());
         // Its neighbours are the rows of the filter; once left, the row is gone.
         app.move_selection(1);
         assert_eq!(app.selected.as_deref(), Some("t6"));
