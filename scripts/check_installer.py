@@ -85,7 +85,7 @@ def check_install_sequence(package):
         assert condition == 'NOT REMOVE="ALL"', f'{package}: unexpected condition for {action}: {condition}'
 
 
-def check_no_reboot(log):
+def check_no_reboot(log, directory=INSTALL):
     import winreg
 
     text = log.read_text(encoding='utf-16', errors='replace')
@@ -96,10 +96,10 @@ def check_no_reboot(log):
             pending, _ = winreg.QueryValueEx(key, 'PendingFileRenameOperations')
         except FileNotFoundError:
             return
-    directory = str(INSTALL).casefold()
-    remaining = [path for path in pending if directory + '\\' in path.casefold()
-                 or path.casefold().endswith(directory)]
-    assert not remaining, f'files in {INSTALL} wait for a reboot: {remaining}'
+    prefix = str(directory).casefold()
+    remaining = [path for path in pending if prefix + '\\' in path.casefold()
+                 or path.casefold().endswith(prefix)]
+    assert not remaining, f'files in {directory} wait for a reboot: {remaining}'
 
 
 def acl(path):
@@ -161,16 +161,16 @@ def wait(condition, what, seconds=60):
     raise AssertionError(f'Timed out: {what}')
 
 
-def cli(config, *arguments, check=True):
-    result = subprocess.run([str(INSTALL / 'krot-cli.exe'), '--config', str(config), *arguments],
+def cli(config, *arguments, check=True, directory=INSTALL):
+    result = subprocess.run([str(directory / 'krot-cli.exe'), '--config', str(config), *arguments],
                             capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
     if check and result.returncode != 0:
         raise AssertionError(f'krot-cli {" ".join(arguments)}: {result.stdout}{result.stderr}')
     return result
 
 
-def attached(config):
-    result = cli(config, 'metrics', check=False)
+def attached(config, directory=INSTALL):
+    result = cli(config, 'metrics', check=False, directory=directory)
     try:
         return result.returncode == 0 and json.loads(result.stdout).get('helper_attached') is True
     except json.JSONDecodeError:
@@ -228,6 +228,22 @@ def check_stopped(config):
     wait(lambda: not helpers(), 'helper ends with the background КРОТ', 30)
 
 
+def upgrade_running(log, upgrade, config, directory=INSTALL):
+    background = subprocess.Popen([str(directory / 'krot.exe'), '--config', str(config), 'serve'],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait(lambda: attached(config, directory), 'old КРОТ is running with interception')
+        assert background.poll() is None, 'the old КРОТ exited before upgrading'
+        # Exercise the package's own process stop, without help from Restart Manager.
+        msiexec(log, '/i', str(upgrade), 'MSIRESTARTMANAGERCONTROL=Disable')
+        assert background.poll() is not None, 'the old КРОТ still runs after upgrading'
+        check_no_reboot(log, directory)
+    finally:
+        if background.poll() is None:
+            background.kill()
+            background.wait()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--package', type=Path, required=True)
@@ -279,20 +295,7 @@ def main():
     check_stopped(config)
 
     step('upgrade with installed КРОТ running')
-    background = subprocess.Popen([installed, '--config', str(config), 'serve'],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        wait(lambda: attached(config), 'old КРОТ is running with interception')
-        assert background.poll() is None, 'the old КРОТ exited before upgrading'
-        log = work / 'upgrade.log'
-        # Exercise the package's own process stop, without help from Restart Manager.
-        msiexec(log, '/i', str(args.upgrade.resolve()), 'MSIRESTARTMANAGERCONTROL=Disable')
-        assert background.poll() is not None, 'the old КРОТ still runs after upgrading'
-        check_no_reboot(log)
-    finally:
-        if background.poll() is None:
-            background.kill()
-            background.wait()
+    upgrade_running(work / 'upgrade.log', args.upgrade.resolve(), config)
     check_installed(args.upgrade_version)
     assert run_values() and task_exists(own_task), 'the upgrade removed autostart'
     check_interception(config)
@@ -313,6 +316,16 @@ def main():
     rules = subprocess.run(['netsh', 'advfirewall', 'firewall', 'show', 'rule', 'name=KROT-service-relay'],
                            capture_output=True, check=False)
     assert rules.returncode != 0, 'firewall rules of the service remain'
+
+    step('upgrade from a custom installation folder to the default folder')
+    previous = PROGRAM_FILES / 'KROT installer test'
+    msiexec(work / 'install-custom.log', '/i', str(args.package.resolve()), f'INSTALLFOLDER={previous}')
+    assert (previous / 'krot.exe').is_file(), previous
+    upgrade_running(work / 'upgrade-custom.log', args.upgrade.resolve(), config, previous)
+    assert not (previous / 'krot.exe').exists(), previous
+    assert (INSTALL / 'krot.exe').is_file(), INSTALL
+    msiexec(work / 'remove-relocated.log', '/x', str(args.upgrade.resolve()))
+    assert not INSTALL.exists(), list(INSTALL.rglob('*'))
     step('done')
 
 
