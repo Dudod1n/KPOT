@@ -17,6 +17,7 @@ use std::{
 use zeroize::Zeroize;
 
 mod apps_view;
+mod card_metrics;
 #[cfg(test)]
 mod screenshots;
 mod style;
@@ -416,6 +417,7 @@ pub(crate) struct Desktop {
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
     snapshot: Option<Snapshot>,
+    card_rates: card_metrics::Rates,
     last_activation: u64,
     selected: Option<String>,
     view: View,
@@ -874,6 +876,7 @@ impl Desktop {
             tx,
             rx,
             snapshot: None,
+            card_rates: card_metrics::Rates::default(),
             last_activation: 0,
             selected: None,
             view: View::Tunnels,
@@ -1096,9 +1099,11 @@ impl Desktop {
                             {
                                 self.dialog = None;
                             }
+                            self.card_rates.record(&snapshot, Instant::now());
                             self.snapshot = Some(*snapshot);
                         }
                         Err(error) => {
+                            self.card_rates.clear();
                             if self.snapshot.is_some()
                                 && !self.update.as_ref().is_some_and(UpdateDialog::busy)
                                 && !matches!(&self.confirm, Some(Confirm::CloseNotice { busy, error, .. }) if *busy || !error.is_empty())
@@ -2222,10 +2227,16 @@ impl Desktop {
                 "unavailable" => pal.error,
                 _ => pal.warn,
             };
-            (crate::udp::state_text(&runtime), color)
+            let text = if runtime.state == "running" {
+                "работает".into()
+            } else {
+                crate::udp::state_text(&runtime)
+            };
+            (text, color)
         };
         let udp_error = &snapshot.udp_error;
         let metrics = snapshot.udp_metrics.get(&tunnel.id);
+        let rates = self.card_rates.tunnel(&tunnel.id);
         let busy = self.pending_operations > 0;
         let clicked = style::group(
             ui,
@@ -2236,32 +2247,37 @@ impl Desktop {
                 if !udp_error.is_empty() {
                     ui.colored_label(pal.error, udp_error);
                 }
-                if let Some(metrics) = metrics {
-                    let lost: u64 = metrics.drops.values().sum::<u64>()
-                        + metrics.relay.drops.values().sum::<u64>();
-                    ui.label(
-                        RichText::new(format!(
-                            "Датаграмм ↑ {} · ↓ {} · потоков {} · потеряно {}",
-                            metrics.sent.datagrams,
-                            metrics.received.datagrams,
-                            metrics.flows_active,
-                            lost
-                        ))
-                        .monospace()
-                        .color(pal.dim),
-                    );
-                    if let (Some(rtt), Some(queue)) =
-                        (metrics.rtt.p95_us, metrics.to_channel_delay.p95_us)
-                    {
-                        ui.label(
-                            RichText::new(format!(
-                                "До сервера p95 {} мс · ожидание в очереди p95 {} мс",
-                                rtt / 1000,
-                                queue / 1000
-                            ))
-                            .monospace()
-                            .color(pal.dim),
+                if runtime.state == "running" {
+                    ui.label(RichText::new(rates.rate_text()).family(style::bold()))
+                        .on_hover_text(
+                            "Скорость UDP этого туннеля. ↑ от приложений, ↓ к приложениям.",
                         );
+                }
+                if let Some(metrics) = metrics {
+                    let totals = card_metrics::Directions {
+                        sent: metrics.sent.bytes,
+                        received: metrics.received.bytes,
+                    };
+                    ui.weak(format!("Объём: {}", totals.volume_text()))
+                        .on_hover_text(
+                            "Объём с запуска UDP-соединения. ↑ от приложений, ↓ к приложениям.",
+                        );
+                    ui.weak(format!(
+                        "UDP: {} активных потоков · ↑ {} · ↓ {} датаграмм",
+                        card_metrics::compact_count(metrics.flows_active),
+                        card_metrics::compact_count(metrics.sent.datagrams),
+                        card_metrics::compact_count(metrics.received.datagrams),
+                    ))
+                    .on_hover_text("Датаграммы за время работы UDP-соединения.");
+                    if let Some(loss) = card_metrics::Loss::tunnel(metrics) {
+                        ui.colored_label(
+                            if loss.warning() { pal.warn } else { pal.dim },
+                            loss.text(),
+                        )
+                        .on_hover_text(loss.details());
+                    }
+                    if let Some((label, detail)) = card_metrics::latency(metrics) {
+                        ui.weak(label).on_hover_text(detail);
                     }
                 }
                 if !consent {
@@ -5650,6 +5666,126 @@ mod tests {
         assert!(changed.may_accept());
         assert_eq!(changed.answer(), Value::Bool(true));
     }
+    #[test]
+    fn traffic_cards_show_rates_and_keep_udp_diagnostics_in_tooltips() {
+        use crate::{
+            apps::AppRule,
+            metrics::Summary,
+            ssh::UdpRuntime,
+            udp::{
+                consent::{TunnelUdp, server},
+                metrics::Traffic,
+                router::RuleMetrics,
+                transport::TransportMetrics,
+            },
+        };
+
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        let mut current = snapshot();
+        current.config.tunnels[0].kind = "D".into();
+        current.divert_attached = true;
+        current.apps.push(AppRule {
+            id: "native-rule".into(),
+            name: "Правило проверки".into(),
+            tunnel_id: "native-tunnel".into(),
+            enabled: true,
+            ..AppRule::default()
+        });
+        let runtime = current
+            .app_runtimes
+            .entry("native-rule".into())
+            .or_default();
+        runtime.state = "running".into();
+        current.udp.tunnels.insert(
+            "native-tunnel".into(),
+            TunnelUdp {
+                enabled: true,
+                server: server(&current.config.tunnels[0]),
+            },
+        );
+        current.udp_runtimes.insert(
+            "native-tunnel".into(),
+            UdpRuntime {
+                state: "running".into(),
+                level: 1,
+                ..Default::default()
+            },
+        );
+        current
+            .udp_rules
+            .insert("native-rule".into(), RuleMetrics::default());
+        current.udp_metrics.insert(
+            "native-tunnel".into(),
+            TransportMetrics {
+                rtt: Summary {
+                    p50_us: Some(31_000),
+                    p95_us: Some(47_000),
+                    ..Default::default()
+                },
+                to_channel_delay: Summary {
+                    p95_us: Some(900),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let now = Instant::now();
+        app.card_rates
+            .record(&current, now - Duration::from_secs(1));
+        current.app_runtimes.get_mut("native-rule").unwrap().sent = 1024;
+        let udp = current.udp_rules.get_mut("native-rule").unwrap();
+        udp.sent = Traffic {
+            datagrams: 490,
+            bytes: 1024,
+        };
+        udp.received = Traffic {
+            datagrams: 500,
+            bytes: 4096,
+        };
+        udp.drops.insert("overflow".into(), 10);
+        let udp = current.udp_metrics.get_mut("native-tunnel").unwrap();
+        udp.sent = Traffic {
+            datagrams: 2_730_000,
+            bytes: 4096,
+        };
+        udp.received = Traffic {
+            datagrams: 300,
+            bytes: 8192,
+        };
+        app.card_rates.record(&current, now);
+        app.snapshot = Some(current);
+        app.initialized = true;
+        app.selected = Some("native-tunnel".into());
+        app.selected_app = Some("native-rule".into());
+
+        app.view = View::Apps;
+        render(&mut app, &ctx, [1280.0, 1000.0]);
+        let rule = render(&mut app, &ctx, [1280.0, 1000.0]);
+        assert!(text_rect(&rule, "↑ 2,0 КБ/с · ↓ 4,0 КБ/с").is_some());
+        assert!(text_rect(&rule, "Потеряно 1,00 %").is_some());
+        assert!(text_rect(&rule, "Задержка до сервера ≈ 31 мс").is_some());
+        assert!(text_rect(&rule, "Переполнилась очередь — 10").is_none());
+        assert!(text_rect(&rule, "DNS ?").is_some());
+
+        app.view = View::Tunnels;
+        render(&mut app, &ctx, [1280.0, 1000.0]);
+        let tunnel = render(&mut app, &ctx, [1280.0, 1000.0]);
+        assert!(text_rect(&tunnel, "UDP через сервер: работает").is_some());
+        assert!(text_rect(&tunnel, "↑ 4,0 КБ/с · ↓ 8,0 КБ/с").is_some());
+        assert!(
+            text_rect(
+                &tunnel,
+                "UDP: 0 активных потоков · ↑ 2,7 млн · ↓ 300 датаграмм"
+            )
+            .is_some()
+        );
+        assert!(text_rect(&tunnel, "Задержка до сервера ≈ 31 мс").is_some());
+        assert!(text_rect(&tunnel, "UDP через сервер: работает, уровень 1").is_none());
+        assert!(text_rect(&tunnel, "Потеряно 0,00 %").is_none());
+    }
+
     #[test]
     fn default_window_shows_last_form_row_and_buttons_without_scrolling() {
         let size = native_options().viewport.inner_size.unwrap();
