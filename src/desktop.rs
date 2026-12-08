@@ -57,7 +57,10 @@ pub fn run(
     eframe::run_native(
         "КРОТ",
         native_options(),
-        Box::new(move |cc| Ok(build(store, client, runtime, no_splash, true, &cc.egui_ctx))),
+        Box::new(move |cc| {
+            fit_initial_window(&cc.egui_ctx);
+            Ok(build(store, client, runtime, no_splash, true, &cc.egui_ctx))
+        }),
     )
     .map_err(|error| anyhow::anyhow!("Не удалось открыть окно КРОТа: {error}"))
 }
@@ -104,6 +107,7 @@ pub fn show_error(message: String) -> anyhow::Result<()> {
         "КРОТ — ошибка запуска",
         native_options(),
         Box::new(move |cc| {
+            fit_initial_window(&cc.egui_ctx);
             configure(&cc.egui_ctx, "dark");
             Ok(Box::new(ErrorWindow(message)))
         }),
@@ -111,14 +115,53 @@ pub fn show_error(message: String) -> anyhow::Result<()> {
     .map_err(|error| anyhow::anyhow!("Не удалось показать ошибку запуска: {error}"))
 }
 
+const DEFAULT_WINDOW_SIZE: egui::Vec2 = egui::vec2(1280.0, 720.0);
+const MIN_WINDOW_SIZE: egui::Vec2 = egui::vec2(700.0, 500.0);
+const WINDOW_ASPECT: egui::Vec2 = egui::vec2(16.0, 9.0);
+
 pub(crate) fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(crate::icons::app_icon())
-            .with_inner_size([1000.0, 800.0])
-            .with_min_inner_size([700.0, 500.0]),
+            .with_inner_size(DEFAULT_WINDOW_SIZE)
+            .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()
     }
+}
+
+/// The monitor and frame measurements from egui are already scaled to logical points.
+pub(crate) fn fit_initial_window(ctx: &egui::Context) {
+    let target = ctx.input(|input| {
+        let viewport = input.viewport();
+        if viewport.maximized == Some(true) || viewport.fullscreen == Some(true) {
+            return None;
+        }
+        let inner = viewport.inner_rect?.size();
+        let frame = viewport
+            .outer_rect
+            .map_or(egui::Vec2::ZERO, |outer| outer.size() - inner);
+        let target = fitted_window_size(viewport.monitor_size?, frame)?;
+        ((target - inner).abs().max_elem() >= 1.0).then_some(target)
+    });
+    if let Some(target) = target {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+    }
+}
+
+fn fitted_window_size(monitor: egui::Vec2, frame: egui::Vec2) -> Option<egui::Vec2> {
+    // Let the platform's initial clamp stand if the monitor cannot fit the minimum at all.
+    if monitor.x < MIN_WINDOW_SIZE.x || monitor.y < MIN_WINDOW_SIZE.y {
+        return None;
+    }
+    // The frame may not be reported before the first paint. Leave space for it and for
+    // a desktop panel, since the viewport reports the whole monitor, including panels.
+    let decorations = frame.max(egui::vec2(16.0, 32.0));
+    let desktop_panel = egui::vec2(0.0, 40.0);
+    let available = (monitor - decorations - desktop_panel)
+        .max(MIN_WINDOW_SIZE)
+        .min(DEFAULT_WINDOW_SIZE);
+    let steps = (available / WINDOW_ASPECT).min_elem().floor();
+    Some((WINDOW_ASPECT * steps).max(MIN_WINDOW_SIZE))
 }
 
 /// Смысловой цвет интерфейса; конкретный цвет выбирает `tone` по теме.
@@ -4103,7 +4146,7 @@ fn endpoint_view(
                 }
                 _ => {}
             }
-            ui.add_enabled_ui(endpoint.auth == "key", |ui| {
+            if endpoint.auth == "key" {
                 ui.label(
                     RichText::new("Файл приватного ключа")
                         .size(13.0)
@@ -4120,7 +4163,7 @@ fn endpoint_view(
                         );
                     });
                 });
-            });
+            }
         });
     });
     browse
@@ -4142,6 +4185,7 @@ fn form_view(ui: &mut egui::Ui, form: &mut TunnelForm, max_height: f32) -> Dialo
             .id_salt("form_scroll")
             .max_height(content_height)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
                 field(ui, "Название туннеля", &mut form.draft.name);
                 ui.add_space(4.0);
                 ui.label(RichText::new("Тип туннеля").size(13.0).color(pal.dim));
@@ -4840,7 +4884,12 @@ mod tests {
             app.dialog = Some(Dialog::Form(Box::new(form)));
             let _ = render(&mut app, &ctx, [700.0, 900.0]);
             let output = render(&mut app, &ctx, [700.0, 900.0]);
-            let pos = text_rect(&output, "Обзор…").unwrap().center();
+            let browse = text_rect(&output, "Обзор…");
+            if auth != "key" {
+                assert!(browse.is_none(), "Key controls are hidden for {auth}");
+                continue;
+            }
+            let pos = browse.unwrap().center();
             let mut request = None;
             let _ = ctx.run(
                 egui::RawInput {
@@ -5789,8 +5838,29 @@ mod tests {
         assert_eq!(changed.answer(), Value::Bool(true));
     }
     #[test]
+    fn default_window_is_widescreen_and_adapts_to_the_monitor() {
+        let viewport = native_options().viewport;
+        assert_eq!(viewport.inner_size, Some(egui::vec2(1280.0, 720.0)));
+        assert_eq!(viewport.min_inner_size, Some(egui::vec2(700.0, 500.0)));
+
+        let frame = egui::vec2(16.0, 40.0);
+        for monitor in [egui::vec2(1366.0, 768.0), egui::vec2(1024.0, 640.0)] {
+            let size = fitted_window_size(monitor, frame).unwrap();
+            assert_eq!(size.x * 9.0, size.y * 16.0);
+            assert!(size.x >= 700.0 && size.y >= 500.0);
+            assert!(size.x + frame.x <= monitor.x);
+            assert!(size.y + frame.y + 40.0 <= monitor.y);
+        }
+        assert_eq!(
+            fitted_window_size(egui::vec2(800.0, 600.0), frame),
+            Some(egui::vec2(784.0, 500.0))
+        );
+        assert_eq!(fitted_window_size(egui::vec2(640.0, 360.0), frame), None);
+    }
+
+    #[test]
     fn default_window_shows_last_form_row_and_buttons_without_scrolling() {
-        let size = native_options().viewport.inner_size.unwrap();
+        let size = fitted_window_size(egui::vec2(1366.0, 768.0), egui::vec2(16.0, 40.0)).unwrap();
         for editing in [false, true] {
             let ctx = egui::Context::default();
             configure(&ctx, "dark");
