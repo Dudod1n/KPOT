@@ -145,10 +145,10 @@
               Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="StopInstalledFolder" Before="InstallExecute"
               Condition="NOT REMOVE=&quot;ALL&quot;" />
-      <!-- Flush the deferred stop before removing the old product. The package's file
-           operations are still scheduled later, so the old version is removed first. -->
+      <!-- Flush the deferred stop before RemoveExistingProducts, even on a first install
+           with no related product. The package's file operations are scheduled later. -->
       <InstallExecute Before="RemoveExistingProducts"
-                      Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE=&quot;ALL&quot;" />
+                      Condition="NOT REMOVE=&quot;ALL&quot;" />
     </InstallExecuteSequence>
 
     <Feature Id="Main" Title="КРОТ" Level="1">

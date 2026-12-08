@@ -62,7 +62,7 @@ def msiexec(log, *arguments):
         raise AssertionError(f'msiexec {" ".join(arguments)} exited with {result.returncode}')
 
 
-def check_upgrade_sequence(package):
+def check_install_sequence(package):
     rows = powershell(
         '$installer = New-Object -ComObject WindowsInstaller.Installer; '
         '$db = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", '
@@ -71,14 +71,18 @@ def check_upgrade_sequence(package):
         '$view.Execute(); '
         '$actions = @(while ($record = $view.Fetch()) { '
         '[pscustomobject]@{ action = $record.GetType().InvokeMember("StringData", "GetProperty", '
-        '$null, $record, @(1)); sequence = $record.GetType().InvokeMember("IntegerData", '
+        '$null, $record, @(1)); condition = $record.GetType().InvokeMember("StringData", '
+        '"GetProperty", $null, $record, @(2)); sequence = $record.GetType().InvokeMember("IntegerData", '
         '"GetProperty", $null, $record, @(3)) } }); '
         'ConvertTo-Json -InputObject $actions -Compress', package=package)
-    sequences = {row['action']: row['sequence'] for row in rows}
+    by_action = {row['action']: row for row in rows}
     actions = ['InstallInitialize', 'StopInstalledFolder', 'InstallExecute', 'RemoveExistingProducts',
                'RemoveFiles', 'InstallFiles']
-    ordered = [sequences[action] for action in actions]
+    ordered = [by_action[action]['sequence'] for action in actions]
     assert all(0 < first < second for first, second in zip(ordered, ordered[1:])), dict(zip(actions, ordered))
+    for action in ('StopInstalledFolder', 'InstallExecute'):
+        condition = by_action[action]['condition']
+        assert condition == 'NOT REMOVE="ALL"', f'{package}: unexpected condition for {action}: {condition}'
 
 
 def check_no_reboot(log):
@@ -233,7 +237,8 @@ def main():
     args = parser.parse_args()
     if sys.platform != 'win32':
         raise SystemExit('Windows only')
-    check_upgrade_sequence(args.upgrade.resolve())
+    check_install_sequence(args.package.resolve())
+    check_install_sequence(args.upgrade.resolve())
     work = Path(tempfile.mkdtemp(prefix='krot-installer-'))
     config = work / 'config.json'
     rule = {'id': 'curl', 'name': 'curl', 'path': r'C:\Windows\System32\curl.exe',
