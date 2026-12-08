@@ -308,7 +308,7 @@ pub(super) fn lever(
     } else {
         0.0
     };
-    let position = if motion {
+    let position = if motion && ui.is_rect_visible(rect) && window_allows_motion(ui) {
         ui.ctx().animate_value_with_time(response.id, target, 0.18)
     } else {
         target
@@ -340,7 +340,7 @@ pub(super) fn lever(
     response
 }
 
-const STATUS_FRAME_TIME: Duration = Duration::from_millis(32);
+const ANIMATION_FRAME_TIME: Duration = Duration::from_millis(32);
 
 fn status_period_ms(tone: Tone) -> Option<u128> {
     match tone {
@@ -366,12 +366,8 @@ fn status_repaint(
     motion_ms: Option<u128>,
     mut tones: impl Iterator<Item = Tone>,
 ) {
-    if motion_ms.is_some()
-        && ui.is_rect_visible(rect)
-        && !ui.input(|input| input.viewport().minimized.unwrap_or(false))
-        && tones.any(|tone| status_period_ms(tone).is_some())
-    {
-        ui.ctx().request_repaint_after(STATUS_FRAME_TIME);
+    if motion_ms.is_some() && tones.any(|tone| status_period_ms(tone).is_some()) {
+        request_motion_frame(ui, rect);
     }
 }
 
@@ -636,6 +632,9 @@ fn dashes(
     if length < 1.0 {
         return;
     }
+    if speed > 0.0 && time.is_some() {
+        request_motion_frame(ui, Rect::from_two_pos(from, to).expand(1.5));
+    }
     let direction = (to - from) / length;
     let period = 16.0;
     // The remainder first: seconds since start times the speed outgrow `f32` within days.
@@ -753,6 +752,30 @@ pub(super) fn mole(ui: &mut egui::Ui, cell: f32, pose: Pose, pal: &Pal) -> egui:
         }
     }
     response
+}
+
+pub(super) fn animated_mole(ui: &mut egui::Ui, cell: f32, time: Option<u128>, pal: &Pal) {
+    let response = mole(ui, cell, Pose::at(time, true), pal);
+    if time.is_some() {
+        request_motion_frame(ui, response.rect);
+    }
+}
+
+/// Keep the busy label visible when motion is disabled.
+pub(super) fn spinner(ui: &mut egui::Ui, motion: bool) {
+    if motion && window_allows_motion(ui) {
+        ui.spinner();
+    }
+}
+
+fn window_allows_motion(ui: &egui::Ui) -> bool {
+    ui.input(|input| input.viewport().minimized != Some(true))
+}
+
+fn request_motion_frame(ui: &egui::Ui, rect: Rect) {
+    if ui.is_rect_visible(rect) && window_allows_motion(ui) {
+        ui.ctx().request_repaint_after(ANIMATION_FRAME_TIME);
+    }
 }
 
 /// The dialog panel: a frame over a darkened window, with an accent strip on top.

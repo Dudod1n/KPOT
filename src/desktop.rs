@@ -25,7 +25,6 @@ mod test_view;
 use apps_view::{AppForm, app_form_view};
 use style::Pal;
 
-const FRAME_TIME: Duration = Duration::from_millis(180);
 const POLL_TIME: Duration = Duration::from_millis(450);
 const MAX_DESKTOP_PREFERENCES_BYTES: usize = 4096;
 const CLOSE_PREFERENCE_ERROR: &str =
@@ -933,12 +932,17 @@ impl Desktop {
         });
     }
     fn poll(&mut self, ctx: &egui::Context) {
-        if self.polling || Instant::now() < self.next_poll {
+        if self.polling {
             return;
         }
         let Some(backend) = &self.backend else {
             return;
         };
+        let delay = self.next_poll.saturating_duration_since(Instant::now());
+        if !delay.is_zero() {
+            ctx.request_repaint_after(delay);
+            return;
+        }
         self.polling = true;
         let (client, tx, ctx) = (backend.client.clone(), self.tx.clone(), ctx.clone());
         backend.runtime.spawn(async move {
@@ -2405,7 +2409,13 @@ impl Desktop {
                     });
                 }
                 Dialog::Help => {
-                    action = help_view(ui, &self.update_check, max_height, &pal);
+                    action = help_view(
+                        ui,
+                        &self.update_check,
+                        max_height,
+                        &pal,
+                        self.anim_ms().is_some(),
+                    );
                 }
                 Dialog::Splash => {
                     action = self.splash_view(ui, max_height);
@@ -2598,10 +2608,10 @@ impl Desktop {
             .max_height((max_height - 60.0).max(120.0))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    style::mole(
+                    style::animated_mole(
                         ui,
                         if max_height < 450.0 { 5.0 } else { 7.0 },
-                        style::Pose::at(self.anim_ms(), true),
+                        self.anim_ms(),
                         &pal,
                     );
                     ui.add_space(12.0);
@@ -2715,12 +2725,7 @@ impl Desktop {
         };
         let small = max_height < 450.0;
         ui.vertical_centered(|ui| {
-            style::mole(
-                ui,
-                if small { 4.0 } else { 7.0 },
-                style::Pose::at(self.anim_ms(), true),
-                &pal,
-            );
+            style::animated_mole(ui, if small { 4.0 } else { 7.0 }, self.anim_ms(), &pal);
             style::caps(ui, "КРОТ / ВОССТАНОВЛЕНИЕ", pal.dim);
             ui.label(
                 RichText::new(title)
@@ -3238,11 +3243,11 @@ impl Desktop {
                     });
                 }
                 UpdateStage::Skipping => {
-                    ui.spinner();
+                    style::spinner(ui, self.anim_ms().is_some());
                     ui.label("Запоминаем выбор…");
                 }
                 UpdateStage::Preparing => {
-                    ui.spinner();
+                    style::spinner(ui, self.anim_ms().is_some());
                     ui.label("Скачиваем и проверяем обновление…");
                     ui.label(
                         RichText::new(
@@ -3252,7 +3257,7 @@ impl Desktop {
                     );
                 }
                 UpdateStage::Launching => {
-                    ui.spinner();
+                    style::spinner(ui, self.anim_ms().is_some());
                     ui.label("Запускаем установщик…");
                 }
                 UpdateStage::Failed(error) => {
@@ -3323,7 +3328,6 @@ impl Desktop {
         self.update_view(ctx);
         self.confirm_view(ctx);
         self.poll(ctx);
-        ctx.request_repaint_after(FRAME_TIME);
         key_target
     }
 }
@@ -3866,7 +3870,13 @@ const HELP_NOTES: [&str; 6] = [
 ];
 
 /// Help: keys as a table, modes and notes, and the update check.
-fn help_view(ui: &mut egui::Ui, check: &UpdateCheck, max_height: f32, pal: &Pal) -> DialogAction {
+fn help_view(
+    ui: &mut egui::Ui,
+    check: &UpdateCheck,
+    max_height: f32,
+    pal: &Pal,
+    motion: bool,
+) -> DialogAction {
     let mut action = DialogAction::None;
     ui.heading("Справка");
     let keys = |ui: &mut egui::Ui, id: &str, rows: &[(&str, &str)]| {
@@ -3944,7 +3954,7 @@ fn help_view(ui: &mut egui::Ui, check: &UpdateCheck, max_height: f32, pal: &Pal)
             action = DialogAction::CheckUpdates;
         }
         if checking {
-            ui.spinner();
+            style::spinner(ui, motion);
             ui.label("Проверяем обновления…");
         }
         match check {
@@ -5571,8 +5581,62 @@ mod tests {
         }
     }
     #[test]
+    fn visible_route_repaints_without_input_and_ignores_hidden_motion() {
+        let frame = Duration::from_millis(33);
+        let delay = |state: &str, motion, minimized, view| {
+            let ctx = egui::Context::default();
+            configure(&ctx, "dark");
+            let mut app = Desktop::new(None, true);
+            let mut sample = snapshot();
+            sample.config.settings.motion = motion;
+            sample.runtimes.get_mut("native-tunnel").unwrap().state = state.into();
+            app.snapshot = Some(sample);
+            app.selected = Some("native-tunnel".into());
+            app.initialized = true;
+            app.view = view;
+            let mut delay = Duration::MAX;
+            // Discard the initial layout passes before measuring the steady request.
+            for _ in 0..5 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    predicted_dt: 0.0,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .minimized = Some(minimized);
+                let output = ctx.run(input, |ctx| {
+                    app.draw(ctx);
+                });
+                delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            delay
+        };
+        let running = delay("running", true, false, View::Tunnels);
+        assert!(
+            running <= frame,
+            "visible running route requested {running:?}"
+        );
+        for idle in [
+            delay("stopped", true, false, View::Tunnels),
+            delay("running", false, false, View::Tunnels),
+            delay("running", true, true, View::Tunnels),
+            delay("running", true, false, View::Apps),
+        ] {
+            assert!(
+                idle >= Duration::from_millis(180),
+                "idle UI requested {idle:?}"
+            );
+        }
+    }
+
+    #[test]
     fn mole_looks_left_right_centre_and_stays_still_without_motion() {
-        assert_eq!(FRAME_TIME, Duration::from_millis(180));
         let looks: Vec<i8> = [0, 1499, 1500, 3000, 4500]
             .map(|ms| style::Pose::at(Some(ms), false).look)
             .to_vec();
