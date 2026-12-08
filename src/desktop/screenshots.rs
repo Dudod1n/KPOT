@@ -46,6 +46,7 @@ fn tunnel(
         target: target.into(),
         target_port,
         reconnect: true,
+        rotate_session: true,
         jumps_enabled: false,
         jumps: Vec::new(),
         enabled,
