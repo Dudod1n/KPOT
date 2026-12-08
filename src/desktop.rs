@@ -2321,8 +2321,9 @@ impl Desktop {
     }
     fn dialog_view(&mut self, ctx: &egui::Context) -> Option<KeyTarget> {
         let mut dialog = self.dialog.take()?;
-        let max_height = (ctx.content_rect().height() - 140.0).max(180.0);
-        let width = (ctx.content_rect().width() - 90.0).min(660.0);
+        let window = ctx.content_rect();
+        let max_height = (window.height() - 140.0).max(180.0);
+        let log_size = (window.size() - egui::Vec2::splat(70.0)).max(egui::Vec2::ZERO);
         let mut action = DialogAction::None;
         let pal = style::pal(ctx);
         let strip = match &dialog {
@@ -2330,8 +2331,9 @@ impl Desktop {
             _ => pal.accent,
         };
         let width = match &dialog {
-            Dialog::Help | Dialog::Logs(_) => (ctx.content_rect().width() - 70.0).min(940.0),
-            _ => width,
+            Dialog::Logs(_) => log_size.x,
+            Dialog::Help => (window.width() - 70.0).min(940.0),
+            _ => (window.width() - 90.0).min(660.0),
         };
         let response = style::modal(ctx, "dialog", strip, |ui| {
             ui.set_width(width);
@@ -2354,6 +2356,7 @@ impl Desktop {
                     action = prompt_view(ui, ctx, prompt, max_height, &pal);
                 }
                 Dialog::Logs(id) => {
+                    ui.set_height(log_size.y);
                     let tunnel = self
                         .snapshot
                         .as_ref()
@@ -2370,42 +2373,45 @@ impl Desktop {
                         );
                     });
                     ui.add_space(6.0);
-                    style::well(&pal)
-                        .inner_margin(egui::Margin {
-                            left: 22,
-                            right: 12,
-                            top: 10,
-                            bottom: 10,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            egui::ScrollArea::vertical()
-                                .stick_to_bottom(true)
-                                .max_height((max_height - 90.0).max(80.0))
-                                .show(ui, |ui| {
-                                    match self
-                                        .snapshot
-                                        .as_ref()
-                                        .and_then(|snapshot| snapshot.runtimes.get(id))
-                                    {
-                                        Some(runtime) if !runtime.logs.is_empty() => {
-                                            for line in &runtime.logs {
-                                                log_line(ui, line, &pal);
-                                            }
-                                        }
-                                        _ => {
-                                            ui.label(
-                                                RichText::new("Журнал пока пуст.").color(pal.dim),
-                                            );
-                                        }
-                                    }
-                                });
-                        });
-                    ui.add_space(8.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
                         if ui.add(style::primary("Назад", &pal)).clicked() {
                             action = DialogAction::Close;
                         }
+                        ui.add_space(8.0);
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            style::well(&pal)
+                                .inner_margin(egui::Margin {
+                                    left: 22,
+                                    right: 12,
+                                    top: 10,
+                                    bottom: 10,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    egui::ScrollArea::vertical()
+                                        .stick_to_bottom(true)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            match self
+                                                .snapshot
+                                                .as_ref()
+                                                .and_then(|snapshot| snapshot.runtimes.get(id))
+                                            {
+                                                Some(runtime) if !runtime.logs.is_empty() => {
+                                                    for line in &runtime.logs {
+                                                        log_line(ui, line, &pal);
+                                                    }
+                                                }
+                                                _ => {
+                                                    ui.label(
+                                                        RichText::new("Журнал пока пуст.")
+                                                            .color(pal.dim),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                });
+                        });
                     });
                 }
                 Dialog::Help => {
@@ -5872,6 +5878,55 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn journal_fills_the_window_and_resizes_after_opening_with_l() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.snapshot = Some(snapshot());
+        app.selected = Some("native-tunnel".into());
+        app.initialized = true;
+        key_frame(&mut app, &ctx, Key::L);
+        assert!(matches!(app.dialog, Some(Dialog::Logs(_))));
+
+        for size in [
+            [700.0, 500.0],
+            [1920.0, 1080.0],
+            [840.0, 960.0],
+            [700.0, 500.0],
+        ] {
+            for log in [vec![], vec!["Длинная запись журнала ".repeat(200)]] {
+                app.snapshot
+                    .as_mut()
+                    .unwrap()
+                    .runtimes
+                    .get_mut("native-tunnel")
+                    .unwrap()
+                    .logs = log.into();
+                render(&mut app, &ctx, size);
+                let output = render(&mut app, &ctx, size);
+                let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+                let dialog = egui::AreaState::load(&ctx, egui::Id::new("dialog"))
+                    .unwrap()
+                    .rect();
+                assert!(
+                    window.contains_rect(dialog),
+                    "{dialog:?} does not fit {size:?}"
+                );
+                assert!(
+                    window.width() - dialog.width() < 60.0,
+                    "{dialog:?} at {size:?}"
+                );
+                assert!(
+                    window.height() - dialog.height() < 60.0,
+                    "{dialog:?} at {size:?}"
+                );
+                let back = text_rect(&output, "Назад").expect("The close button stays visible");
+                assert!(window.contains_rect(back));
+            }
+        }
+    }
+
     #[test]
     fn native_views_render_headlessly_at_minimum_window_size() {
         let ctx = egui::Context::default();
