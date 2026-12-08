@@ -7,7 +7,13 @@ use super::*;
 use crate::{
     apps::{AppRule, AppRuntime},
     config::{Config, Settings},
+    metrics::Summary,
     ssh::{Prompt, Runtime, UdpRuntime},
+    udp::{
+        metrics::Traffic,
+        router::RuleMetrics,
+        transport::{RelayMetrics, TransportMetrics},
+    },
 };
 use std::collections::{HashMap, VecDeque};
 
@@ -287,9 +293,54 @@ fn demo(extra_tunnels: usize, extra_rules: usize) -> Snapshot {
             ..Default::default()
         },
     );
-    snapshot
-        .udp_metrics
-        .insert("socks".into(), Default::default());
+    snapshot.udp_metrics.insert(
+        "socks".into(),
+        TransportMetrics {
+            sent: Traffic {
+                datagrams: 730_913,
+                bytes: 390_000_000,
+            },
+            received: Traffic {
+                datagrams: 3_104_680,
+                bytes: 2_500_000_000,
+            },
+            flows_active: 25,
+            drops: [("overflow".into(), 1_729)].into(),
+            rtt: Summary {
+                p50_us: Some(31_000),
+                p95_us: Some(47_000),
+                ..Default::default()
+            },
+            to_channel_delay: Summary {
+                p95_us: Some(300),
+                ..Default::default()
+            },
+            relay: RelayMetrics {
+                to_network: Traffic {
+                    datagrams: 729_184,
+                    bytes: 388_000_000,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    snapshot.udp_rules.insert(
+        "tg".into(),
+        RuleMetrics {
+            flows_active: 10,
+            sent: Traffic {
+                datagrams: 453_611,
+                bytes: 210_000_000,
+            },
+            received: Traffic {
+                datagrams: 2_737_005,
+                bytes: 2_010_000_000,
+            },
+            drops: [("overflow".into(), 1_276)].into(),
+            ..Default::default()
+        },
+    );
     snapshot
 }
 
@@ -314,7 +365,23 @@ type Setup = Box<dyn Fn(&mut Desktop)>;
 /// Every screen of issue #48 in the mock-up's order, with the file name it is saved under.
 fn scenes() -> Vec<(&'static str, Setup)> {
     fn base(app: &mut Desktop, extra_tunnels: usize, extra_rules: usize) {
-        app.snapshot = Some(demo(extra_tunnels, extra_rules));
+        let current = demo(extra_tunnels, extra_rules);
+        let mut previous = current.clone();
+        let tcp = previous.app_runtimes.get_mut("tg").unwrap();
+        tcp.sent -= 8 * 1024;
+        tcp.received -= 300 * 1024;
+        let udp = previous.udp_rules.get_mut("tg").unwrap();
+        udp.sent.bytes -= 4 * 1024;
+        udp.received.bytes -= 40 * 1024;
+        let udp = previous.udp_metrics.get_mut("socks").unwrap();
+        udp.sent.bytes -= 15 * 1024;
+        udp.received.bytes -= 420 * 1024;
+        let now = Instant::now();
+        app.card_rates.clear();
+        app.card_rates
+            .record(&previous, now - Duration::from_secs(1));
+        app.card_rates.record(&current, now);
+        app.snapshot = Some(current);
         app.deferred.insert("demo-password".into());
         app.initialized = true;
         app.dialog = None;

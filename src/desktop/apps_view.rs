@@ -1,4 +1,5 @@
 //! The «Приложения» tab: rules that send one executable through a SOCKS5 tunnel.
+use super::card_metrics::{AppTraffic, Loss, compact_count, latency};
 use super::*;
 use crate::apps::{AppRule, Process};
 
@@ -76,21 +77,6 @@ pub(super) fn app_state_label(state: &str) -> (&'static str, Tone) {
         ),
         "unavailable" => ("◌ Перехват недоступен", Tone::Dim),
         _ => ("○ Остановлено", Tone::Dim),
-    }
-}
-
-fn bytes(value: u64) -> String {
-    const UNITS: [&str; 4] = ["Б", "КБ", "МБ", "ГБ"];
-    let mut amount = value as f64;
-    let mut unit = 0;
-    while amount >= 1024.0 && unit < UNITS.len() - 1 {
-        amount /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{value} Б")
-    } else {
-        format!("{amount:.1} {}", UNITS[unit])
     }
 }
 
@@ -444,6 +430,17 @@ impl Desktop {
             })
             .unwrap_or_default();
         let runtime = runtime.unwrap_or_default();
+        let totals = self
+            .snapshot
+            .as_ref()
+            .map_or_else(AppTraffic::default, |snapshot| {
+                AppTraffic::from_snapshot(snapshot, &rule.id)
+            });
+        let speed = if matches!(state.as_str(), "running" | "direct") {
+            self.card_rates.app(&rule.id)
+        } else {
+            AppTraffic::default()
+        };
         style::caps(ui, "На участке · правило", pal.dim);
         ui.label(
             RichText::new(&rule.name)
@@ -461,7 +458,15 @@ impl Desktop {
             .wrap(),
         );
         ui.add_space(4.0);
-        ui.label(RichText::new(label).family(style::bold()).color(color));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(label).family(style::bold()).color(color));
+            ui.label(RichText::new(speed.combined().rate_text()).family(style::bold()))
+                .on_hover_text(format!(
+                    "Скорость перехваченного трафика. ↑ от приложения, ↓ к приложению.\nTCP {}\nUDP {}",
+                    speed.tcp.rate_text(),
+                    speed.udp.rate_text(),
+                ));
+        });
         ui.add_space(8.0);
         match (state.as_str(), &tunnel) {
             ("orphan", _) => {
@@ -515,18 +520,16 @@ impl Desktop {
                     ui.colored_label(pal.error, "Туннель: удалён");
                 }
             }
-            self.rule_udp(ui, ctx, rule, tunnel.as_ref());
-            ui.label(
-                RichText::new(format!(
-                    "Соединений {} · всего {} · ↑ {} · ↓ {}",
-                    runtime.connections,
-                    runtime.total,
-                    bytes(runtime.sent),
-                    bytes(runtime.received)
-                ))
-                .monospace()
-                .color(pal.dim),
-            );
+            ui.weak(format!("Объём: {}", totals.combined().volume_text()))
+                .on_hover_text(format!(
+                    "↑ от приложения, ↓ к приложению.\nTCP с запуска перехвата: {}\nUDP с запуска фона: {}",
+                    totals.tcp.volume_text(), totals.udp.volume_text(),
+                ));
+            ui.weak(format!(
+                "TCP: {} активных · {} попыток с запуска перехвата",
+                compact_count(runtime.connections), compact_count(runtime.total),
+            ));
+            self.rule_udp(ui, ctx, rule, tunnel.as_ref(), pal);
         });
         ui.add_space(8.0);
         for text in [
@@ -589,6 +592,7 @@ impl Desktop {
         ctx: &egui::Context,
         rule: &AppRule,
         tunnel: Option<&crate::config::Tunnel>,
+        pal: &Pal,
     ) {
         let Some(snapshot) = &self.snapshot else {
             return;
@@ -608,47 +612,43 @@ impl Desktop {
             .map(|runtime| runtime.state.as_str())
             .unwrap_or("stopped");
         let text = match (state, running, consent) {
-            ("direct", ..) => "Трафик: туннель не работает, всё идёт напрямую, включая UDP",
-            ("blocked", ..) => "Трафик: туннель не работает, сеть приложения закрыта",
-            ("running", ..) => match (running, consent) {
-                (true, _) if quic => "Трафик: TCP и UDP через туннель, включая QUIC",
-                (true, _) => {
-                    "Трафик: TCP и UDP через туннель; QUIC (UDP 443) блокируется, браузер переходит на TCP"
-                }
-                (false, true) => {
-                    "Трафик: только TCP; UDP через сервер ещё не работает, поэтому UDP блокируется"
-                }
-                (false, false) => {
-                    "Трафик: только TCP; UDP блокируется — включите «UDP через сервер» в туннеле"
-                }
-            },
-            _ => "Трафик: правило сейчас не перехватывает приложение",
+            ("direct", ..) => "UDP идёт напрямую",
+            ("blocked", ..) => "UDP блокируется",
+            ("running", true, _) if quic => "UDP через туннель, включая QUIC",
+            ("running", true, _) => "UDP через туннель, QUIC блокируется",
+            ("running", false, true) => "UDP блокируется до запуска помощника relay",
+            ("running", false, false) => "UDP блокируется. Включите «UDP через сервер» в туннеле",
+            _ => "Перехват UDP сейчас выключен",
         };
-        ui.weak(text);
-        ui.weak("Имена для приложения разрешает система Windows (служба DNS-клиент) напрямую; через туннель идут только DNS-запросы, которые приложение отправляет само.");
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(text);
+            ui.weak("DNS ?").on_hover_text(
+                "Имена для приложения разрешает служба DNS-клиента Windows напрямую. Через туннель идут DNS-запросы, которые приложение отправляет само.",
+            );
+        });
         let helper = snapshot.udp_helper.get(&rule.id);
         let routed = snapshot.udp_rules.get(&rule.id);
-        if helper.is_some() || routed.is_some() {
-            let captured = helper.map_or(0, |stats| stats.captured.datagrams);
-            let injected = helper.map_or(0, |stats| stats.injected.datagrams);
-            let drops = |map: Option<&std::collections::BTreeMap<String, u64>>, reason: &str| {
-                map.and_then(|map| map.get(reason)).copied().unwrap_or(0)
-            };
-            let helper_drops = helper.map(|stats| &stats.drops);
-            let routed_drops = routed.map(|stats| &stats.drops);
-            let lost = |reason: &str| drops(helper_drops, reason) + drops(routed_drops, reason);
+        if let Some(stats) = routed {
+            let received =
+                helper.map_or(stats.received.datagrams, |helper| helper.injected.datagrams);
             ui.weak(format!(
-                "UDP: ↑ {captured} · ↓ {injected} датаграмм · потоков {}",
-                routed.map_or(0, |stats| stats.flows_active)
-            ));
-            ui.weak(format!(
-                "Потери: срок годности {} · переполнение {} · размер {} · канал {} · QUIC заблокирован {}",
-                lost("expired"),
-                lost("overflow"),
-                lost("size"),
-                lost("channel"),
-                lost("quic")
-            ));
+                "UDP: {} активных потоков · ↑ {} · ↓ {} датаграмм",
+                compact_count(stats.flows_active),
+                compact_count(stats.sent.datagrams),
+                compact_count(received),
+            ))
+            .on_hover_text("↑ от приложения, ↓ к приложению. Датаграммы за время работы фона.");
+        }
+        if let Some(loss) = Loss::rule(helper, routed) {
+            ui.colored_label(if loss.warning() { pal.warn } else { pal.dim }, loss.text())
+                .on_hover_text(loss.details());
+        }
+        if running
+            && let Some((label, detail)) = tunnel
+                .and_then(|tunnel| snapshot.udp_metrics.get(&tunnel.id))
+                .and_then(latency)
+        {
+            ui.weak(label).on_hover_text(detail);
         }
         let mut wanted = quic;
         if ui
