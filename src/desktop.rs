@@ -420,6 +420,8 @@ pub(crate) struct Desktop {
     selected: Option<String>,
     view: View,
     selected_app: Option<String>,
+    reveal_tunnel_selection: bool,
+    reveal_app_selection: bool,
     busy_apps: HashSet<String>,
     fetching_components: bool,
     divert_auto_tried: bool,
@@ -878,6 +880,8 @@ impl Desktop {
             selected: None,
             view: View::Tunnels,
             selected_app: None,
+            reveal_tunnel_selection: false,
+            reveal_app_selection: false,
             busy_apps: HashSet::new(),
             fetching_components: false,
             divert_auto_tried: false,
@@ -1058,19 +1062,17 @@ impl Desktop {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                             }
-                            if self.selected.as_ref().is_none_or(|id| {
-                                !snapshot.config.tunnels.iter().any(|t| &t.id == id)
-                            }) {
-                                self.selected =
-                                    snapshot.config.tunnels.first().map(|t| t.id.clone());
-                            }
-                            if self
+                            let choose_tunnel = self.selected.as_ref().is_none_or(|id| {
+                                !snapshot
+                                    .config
+                                    .tunnels
+                                    .iter()
+                                    .any(|tunnel| &tunnel.id == id)
+                            });
+                            let choose_app = self
                                 .selected_app
                                 .as_ref()
-                                .is_none_or(|id| !snapshot.apps.iter().any(|rule| &rule.id == id))
-                            {
-                                self.selected_app = snapshot.apps.first().map(|r| r.id.clone());
-                            }
+                                .is_none_or(|id| !snapshot.apps.iter().any(|rule| &rule.id == id));
                             self.deferred.retain(|id| {
                                 snapshot.prompts.values().any(|prompt| &prompt.id == id)
                             });
@@ -1097,6 +1099,12 @@ impl Desktop {
                                 self.dialog = None;
                             }
                             self.snapshot = Some(*snapshot);
+                            if choose_tunnel {
+                                self.move_selection(0);
+                            }
+                            if choose_app {
+                                self.move_app_selection(0);
+                            }
                         }
                         Err(error) => {
                             if self.snapshot.is_some()
@@ -1167,10 +1175,18 @@ impl Desktop {
                             match operation {
                                 Operation::SaveForm(id) => {
                                     self.selected = Some(id);
+                                    if self.selected_tunnel().is_none() {
+                                        self.filter = Group::All;
+                                    }
+                                    self.reveal_tunnel_selection = true;
                                     self.dialog = None;
                                 }
                                 Operation::SaveApp(id) => {
                                     self.selected_app = Some(id);
+                                    if self.selected_app().is_none() {
+                                        self.app_filter = Group::All;
+                                    }
+                                    self.reveal_app_selection = true;
                                     self.dialog = None;
                                 }
                                 Operation::Delete => {
@@ -1262,6 +1278,15 @@ impl Desktop {
             .is_some_and(|snapshot| snapshot.config.settings.motion)
             .then(|| self.started.elapsed().as_millis())
     }
+    fn tunnel_in_filter(&self, tunnel: &Tunnel) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            in_filter(
+                snapshot.config.tunnels.len(),
+                self.filter,
+                Self::tunnel_group(self.state(tunnel)),
+            )
+        })
+    }
     fn selected_tunnel(&self) -> Option<Tunnel> {
         self.snapshot
             .as_ref()?
@@ -1269,6 +1294,7 @@ impl Desktop {
             .tunnels
             .iter()
             .find(|tunnel| Some(&tunnel.id) == self.selected.as_ref())
+            .filter(|tunnel| self.tunnel_in_filter(tunnel))
             .cloned()
     }
     fn toggle(&mut self, ctx: &egui::Context, tunnel: &Tunnel) {
@@ -1427,29 +1453,14 @@ impl Desktop {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let tunnels = &snapshot.config.tunnels;
-        // Only the rows the list shows: a hidden tunnel must not be selected or toggled.
-        let shown: Vec<&str> = tunnels
+        let rows = snapshot
+            .config
+            .tunnels
             .iter()
-            .filter(|tunnel| {
-                self.selected.as_ref() == Some(&tunnel.id)
-                    || in_filter(
-                        tunnels.len(),
-                        self.filter,
-                        Self::tunnel_group(self.state(tunnel)),
-                    )
-            })
-            .map(|tunnel| tunnel.id.as_str())
-            .collect();
-        if shown.is_empty() {
-            return;
-        }
-        let index = shown
-            .iter()
-            .position(|id| Some(*id) == self.selected.as_deref())
-            .unwrap_or(0);
-        let next = index.saturating_add_signed(delta).min(shown.len() - 1);
-        self.selected = Some(shown[next].to_owned());
+            .map(|tunnel| (tunnel.id.as_str(), self.tunnel_in_filter(tunnel)));
+        let selected = move_in_filtered_list(rows, self.selected.as_deref(), delta);
+        self.reveal_tunnel_selection |= self.selected != selected;
+        self.selected = selected;
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if self.confirm.is_some() || self.dialog.is_some() || self.update.is_some() {
@@ -1626,7 +1637,11 @@ impl Desktop {
                                 ui.set_width(ui.available_width());
                                 self.detail(ui, ctx, &tunnel, &pal);
                             });
-                        } else {
+                        } else if self
+                            .snapshot
+                            .as_ref()
+                            .is_none_or(|snapshot| snapshot.config.tunnels.is_empty())
+                        {
                             style::card(&pal).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 style::caps(ui, "На участке", pal.dim);
@@ -1813,43 +1828,19 @@ impl Desktop {
                     }
                 });
             });
-        // A selection the new filter hides moves to the first row of the filter; with none
-        // it stays, and its row with it.
         if refiltered {
             if apps {
-                let hidden = self.selected_app().is_some_and(|rule| {
-                    let rules = self
-                        .snapshot
-                        .as_ref()
-                        .map_or(0, |snapshot| snapshot.apps.len());
-                    !in_filter(
-                        rules,
-                        self.app_filter,
-                        Self::app_group(&rule, self.app_state(&rule)),
-                    )
-                });
-                if hidden {
-                    let kept = self.selected_app.take();
+                if self.selected_app().is_none() {
+                    self.selected_app = None;
                     self.move_app_selection(0);
-                    self.selected_app = self.selected_app.take().or(kept);
                 }
+                self.reveal_app_selection = true;
             } else {
-                let hidden = self.selected_tunnel().is_some_and(|tunnel| {
-                    let tunnels = self
-                        .snapshot
-                        .as_ref()
-                        .map_or(0, |snapshot| snapshot.config.tunnels.len());
-                    !in_filter(
-                        tunnels,
-                        self.filter,
-                        Self::tunnel_group(self.state(&tunnel)),
-                    )
-                });
-                if hidden {
-                    let kept = self.selected.take();
+                if self.selected_tunnel().is_none() {
+                    self.selected = None;
                     self.move_selection(0);
-                    self.selected = self.selected.take().or(kept);
                 }
+                self.reveal_tunnel_selection = true;
             }
         }
     }
@@ -1877,7 +1868,8 @@ impl Desktop {
                     color: tone_of(pal, color),
                     filled: !matches!(state, "stopped" | "idle"),
                     blink: matches!(state, "waiting" | "connecting" | "reconnecting"),
-                    selected: self.selected.as_ref() == Some(&tunnel.id),
+                    selected: self.selected.as_ref() == Some(&tunnel.id)
+                        && self.tunnel_in_filter(tunnel),
                     name: format!("{}: {label}", tunnel.name),
                     group: Self::tunnel_group(state),
                 }
@@ -1886,11 +1878,13 @@ impl Desktop {
         (lamps, running)
     }
     fn tunnel_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Pal) {
-        let tunnels = self
+        let mut tunnels = self
             .snapshot
             .as_ref()
             .map(|snapshot| snapshot.config.tunnels.clone())
             .unwrap_or_default();
+        let has_tunnels = !tunnels.is_empty();
+        tunnels.retain(|tunnel| self.tunnel_in_filter(tunnel));
         style::caps(ui, "Мои туннели", pal.dim);
         ui.add_space(6.0);
         egui::ScrollArea::vertical()
@@ -1898,6 +1892,10 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 if tunnels.is_empty() {
+                    if has_tunnels {
+                        ui.label(RichText::new("Нет туннелей в этой группе.").color(pal.dim));
+                        return;
+                    }
                     ui.add_space(16.0);
                     style::mole(ui, 3.0, style::Pose::default(), pal);
                     ui.add_space(8.0);
@@ -1913,13 +1911,6 @@ impl Desktop {
                 for tunnel in &tunnels {
                     let state = self.state(tunnel).to_owned();
                     let selected = self.selected.as_ref() == Some(&tunnel.id);
-                    // The selected row stays while its new state is outside the filter: keys
-                    // act on the selection, which must be a row the list shows.
-                    if !selected
-                        && !in_filter(tunnels.len(), self.filter, Self::tunnel_group(&state))
-                    {
-                        continue;
-                    }
                     let (label, color) = state_label(&state);
                     let color = tone_of(pal, color);
                     let busy = self.busy_tunnels.contains(&tunnel.id);
@@ -1953,6 +1944,9 @@ impl Desktop {
                             .inner
                         },
                     );
+                    if selected && std::mem::take(&mut self.reveal_tunnel_selection) {
+                        row.response.scroll_to_me(None);
+                    }
                     if row.lever {
                         self.selected = Some(tunnel.id.clone());
                         self.toggle(ctx, tunnel);
@@ -3403,6 +3397,32 @@ enum Group {
 /// Whether a row of this group is shown: filters apply only to long lists.
 fn in_filter(len: usize, filter: Group, group: Group) -> bool {
     len <= style::LONG_LIST || filter == Group::All || group == filter
+}
+
+/// Moves over matching rows, using a row that changed group only as the starting position.
+fn move_in_filtered_list<'a>(
+    rows: impl Iterator<Item = (&'a str, bool)>,
+    selected: Option<&str>,
+    delta: isize,
+) -> Option<String> {
+    let mut shown = Vec::new();
+    let mut position = None;
+    for (id, visible) in rows {
+        if selected == Some(id) {
+            position = Some((shown.len(), visible));
+        }
+        if visible {
+            shown.push(id);
+        }
+    }
+    let next = match position {
+        Some((index, false)) if delta > 0 => index.saturating_add_signed(delta - 1),
+        Some((index, _)) => index.saturating_add_signed(delta),
+        None => 0,
+    };
+    shown
+        .get(next.min(shown.len().saturating_sub(1)))
+        .map(|id| (*id).to_owned())
 }
 
 fn tone_of(pal: &Pal, tone: Tone) -> Color32 {
@@ -6287,6 +6307,141 @@ mod tests {
             .insert("t11".into(), pending("t11", "p11", "password"));
         snapshot
     }
+    fn lists_with_filterable_rows() -> Snapshot {
+        let mut snapshot = long_list();
+        snapshot.apps = (0..10)
+            .map(|index| crate::apps::AppRule {
+                id: format!("a{index}"),
+                name: format!("правило {index}"),
+                tunnel_id: "t0".into(),
+                enabled: index < 4,
+                ..Default::default()
+            })
+            .collect();
+        snapshot.app_runtimes = (0..10)
+            .map(|index| {
+                (
+                    format!("a{index}"),
+                    crate::apps::AppRuntime {
+                        state: if index < 2 { "running" } else { "unavailable" }.into(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        snapshot
+    }
+
+    #[test]
+    fn empty_filters_hide_previous_selection_across_polls_and_tabs() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.initialized = true;
+        let mut snapshot = lists_with_filterable_rows();
+        snapshot.config.tunnels.truncate(10);
+        snapshot.runtimes.clear();
+        snapshot.prompts.clear();
+        snapshot
+            .apps
+            .iter_mut()
+            .for_each(|rule| rule.enabled = false);
+        snapshot
+            .app_runtimes
+            .values_mut()
+            .for_each(|runtime| runtime.state = "unavailable".into());
+        app.snapshot = Some(snapshot.clone());
+        app.selected = Some("t4".into());
+        app.selected_app = Some("a4".into());
+
+        let output = click_label(&mut app, &ctx, "Работают · 0");
+        assert!(text_rect(&output, "туннель 4").is_none());
+        assert!(text_rect(&output, "Нет туннелей в этой группе.").is_some());
+        assert!(app.selected_tunnel().is_none());
+        app.tx
+            .send(Event::Snapshot(Ok(Box::new(snapshot.clone()))))
+            .unwrap();
+        key_frame(&mut app, &ctx, Key::ArrowDown);
+        key_frame(&mut app, &ctx, Key::Delete);
+        assert!(
+            app.confirm.is_none(),
+            "Клавиши не действуют на скрытый туннель"
+        );
+
+        key_frame(&mut app, &ctx, Key::Num2);
+        let output = click_label(&mut app, &ctx, "Без туннеля · 0");
+        assert!(text_rect(&output, "правило 4").is_none());
+        assert!(text_rect(&output, "Нет правил в этой группе.").is_some());
+        assert!(app.selected_app().is_none());
+        app.tx
+            .send(Event::Snapshot(Ok(Box::new(snapshot))))
+            .unwrap();
+        key_frame(&mut app, &ctx, Key::ArrowUp);
+        key_frame(&mut app, &ctx, Key::Delete);
+        assert!(
+            app.confirm.is_none(),
+            "Клавиши не действуют на скрытое правило"
+        );
+        assert_eq!(
+            (app.filter, app.app_filter),
+            (Group::Live, Group::Attention)
+        );
+
+        key_frame(&mut app, &ctx, Key::Num1);
+        click_label(&mut app, &ctx, "Выключены · 10");
+        assert_eq!(app.selected.as_deref(), Some("t0"));
+        key_frame(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(app.selected.as_deref(), Some("t1"));
+        assert_eq!(app.app_filter, Group::Attention);
+    }
+
+    #[test]
+    fn filtered_row_counts_match_the_buttons_on_both_tabs() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.initialized = true;
+        app.snapshot = Some(lists_with_filterable_rows());
+        app.deferred.insert("p11".into());
+        app.selected = Some("t4".into());
+        app.selected_app = Some("a4".into());
+
+        for (button, expected) in [
+            ("Работают · 6", &[0, 2, 4, 6, 8, 10][..]),
+            ("Ждут · 1", &[11][..]),
+            ("Выключены · 5", &[1, 3, 5, 7, 9][..]),
+            ("Все · 12", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..]),
+        ] {
+            click_label(&mut app, &ctx, button);
+            let output = render(&mut app, &ctx, [1000.0, 1500.0]);
+            for index in 0..12 {
+                assert_eq!(
+                    text_rect(&output, &format!("туннель {index}")).is_some(),
+                    expected.contains(&index),
+                    "{button}, туннель {index}",
+                );
+            }
+        }
+
+        key_frame(&mut app, &ctx, Key::Num2);
+        for (button, expected) in [
+            ("Через туннель · 2", &[0, 1][..]),
+            ("Без туннеля · 2", &[2, 3][..]),
+            ("Выключены · 6", &[4, 5, 6, 7, 8, 9][..]),
+            ("Все · 10", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..]),
+        ] {
+            click_label(&mut app, &ctx, button);
+            let output = render(&mut app, &ctx, [1000.0, 1500.0]);
+            for index in 0..10 {
+                assert_eq!(
+                    text_rect(&output, &format!("правило {index}")).is_some(),
+                    expected.contains(&index),
+                    "{button}, правило {index}",
+                );
+            }
+        }
+    }
+
     #[test]
     fn arrows_and_filter_change_never_select_a_hidden_tunnel() {
         let ctx = egui::Context::default();
@@ -6324,14 +6479,17 @@ mod tests {
         app.filter = Group::Live;
         app.selected = Some("t4".into());
         let shows = |output: &egui::FullOutput, label: &str| text_rect(output, label).is_some();
-        // The selected tunnel stops: it is outside the «Работают» filter now, but its row
-        // and the selection stay, so keys act neither on a hidden row nor on another one.
+        // When the selected tunnel stops, only its position survives for arrow navigation.
+        // Its row, detail card and shortcuts are hidden by the active filter.
         let mut next = long_list();
         next.runtimes.get_mut("t4").unwrap().state = "stopped".into();
         app.tx.send(Event::Snapshot(Ok(Box::new(next)))).unwrap();
         app.drain(&ctx);
         assert_eq!(app.selected.as_deref(), Some("t4"));
-        assert!(shows(&render(&mut app, &ctx, [900.0, 700.0]), "туннель 4"));
+        assert!(app.selected_tunnel().is_none());
+        assert!(!shows(&render(&mut app, &ctx, [900.0, 700.0]), "туннель 4"));
+        key_frame(&mut app, &ctx, Key::Delete);
+        assert!(app.confirm.is_none());
         // Its neighbours are the rows of the filter; once left, the row is gone.
         app.move_selection(1);
         assert_eq!(app.selected.as_deref(), Some("t6"));
