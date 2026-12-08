@@ -30,6 +30,12 @@ TRUSTED_INSTALLER = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478
 # DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE.
 WRITE_RIGHTS = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000
 INHERIT_ONLY = 2
+COMMAND_TIMEOUT = 30
+MSI_TIMEOUT = 180
+EXIT_TIMEOUT = 10
+HELPER_PROCESSES = (
+    'Get-CimInstance Win32_Process -Filter "Name=\'krot.exe\'" | '
+    'Where-Object { $_.CommandLine -like "*divert-service*" }')
 
 
 def sha256(path):
@@ -40,11 +46,25 @@ def step(text):
     print(f'== {text}', flush=True)
 
 
+def run_captured(command, *, check=False, env=None):
+    # Avoid waiting for EOF on a pipe that a Windows descendant may still hold after
+    # subprocess kills the timed-out process.
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                                env=env, timeout=COMMAND_TIMEOUT)
+        stdout.seek(0)
+        stderr.seek(0)
+        result.stdout, result.stderr = stdout.read(), stderr.read()
+    if check:
+        result.check_returncode()
+    return result
+
+
 def powershell(script, **variables):
     environment = dict(os.environ, **{f'KROT_{key.upper()}': str(value) for key, value in variables.items()})
     prologue = '[Console]::OutputEncoding = [Text.Encoding]::UTF8; $ErrorActionPreference = "Stop"; '
-    result = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', prologue + script],
-                            capture_output=True, env=environment, check=False)
+    result = run_captured(['powershell', '-NoProfile', '-NonInteractive', '-Command', prologue + script],
+                          env=environment)
     output = result.stdout.decode('utf-8', 'replace').strip()
     if result.returncode != 0:
         raise AssertionError(f'PowerShell failed: {result.stderr.decode("utf-8", "replace")}\n{output}')
@@ -55,14 +75,30 @@ def as_list(value):
     return [] if value is None else value if isinstance(value, list) else [value]
 
 
+def print_msi_log(log):
+    try:
+        tail = log.read_text(encoding='utf-16', errors='replace')[-20_000:]
+    except OSError as error:
+        print(f'Cannot read MSI log {log}: {error}', flush=True)
+    else:
+        print(tail, flush=True)
+
+
 def msiexec(log, *arguments):
-    result = subprocess.run(['msiexec', *arguments, '/qn', '/norestart', '/l*v', str(log)], check=False)
+    step(f'msiexec {arguments[0]} ({log.name})')
+    command = ['msiexec', *arguments, '/qn', '/norestart', '/l*v!', str(log)]
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, timeout=MSI_TIMEOUT)
+    except subprocess.TimeoutExpired as error:
+        print_msi_log(log)
+        raise AssertionError(f'msiexec did not finish within {MSI_TIMEOUT} seconds ({log.name})') from error
     if result.returncode != 0:
-        print(Path(log).read_text(encoding='utf-16', errors='replace')[-20000:])
+        print_msi_log(log)
         raise AssertionError(f'msiexec {" ".join(arguments)} exited with {result.returncode}')
 
 
 def check_install_sequence(package):
+    step(f'check action sequence in {package.name}')
     rows = powershell(
         '$installer = New-Object -ComObject WindowsInstaller.Installer; '
         '$db = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", '
@@ -138,11 +174,10 @@ def uninstall_entries():
         'Select-Object DisplayName, DisplayVersion | ConvertTo-Json -Compress'))
 
 
-def helpers():
+def helper_owners():
     """Owners of the running helpers that the service started."""
     return as_list(powershell(
-        'Get-CimInstance Win32_Process -Filter "Name=\'krot.exe\'" | '
-        'Where-Object { $_.CommandLine -like "*divert-service*" } | '
+        HELPER_PROCESSES + ' | '
         'ForEach-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User } | ConvertTo-Json -Compress'))
 
 
@@ -162,17 +197,20 @@ def wait(condition, what, seconds=60):
 
 
 def cli(config, *arguments, check=True, directory=INSTALL):
-    result = subprocess.run([str(directory / 'krot-cli.exe'), '--config', str(config), *arguments],
-                            capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
+    result = run_captured([str(directory / 'krot-cli.exe'), '--config', str(config), *arguments])
     if check and result.returncode != 0:
-        raise AssertionError(f'krot-cli {" ".join(arguments)}: {result.stdout}{result.stderr}')
+        output = (result.stdout + result.stderr).decode('utf-8', 'replace')
+        raise AssertionError(f'krot-cli {" ".join(arguments)}: {output}')
     return result
 
 
 def attached(config, directory=INSTALL):
     result = cli(config, 'metrics', check=False, directory=directory)
     try:
-        return result.returncode == 0 and json.loads(result.stdout).get('helper_attached') is True
+        if result.returncode != 0:
+            return False
+        report = json.loads(result.stdout.decode('utf-8', 'replace'))
+        return report.get('helper_attached') is True
     except json.JSONDecodeError:
         return False
 
@@ -183,12 +221,12 @@ def task_name(registration, executable):
 
 
 def task_exists(name):
-    return subprocess.run(['schtasks', '/query', '/tn', name], capture_output=True, check=False).returncode == 0
+    return run_captured(['schtasks', '/query', '/tn', name]).returncode == 0
 
 
 def create_task(name, executable):
-    subprocess.run(['schtasks', '/create', '/tn', name, '/tr', f'"{executable}" serve', '/sc', 'onlogon', '/f'],
-                   check=True, capture_output=True)
+    run_captured(['schtasks', '/create', '/tn', name, '/tr', f'"{executable}" serve', '/sc', 'onlogon', '/f'],
+                 check=True)
 
 
 def run_values():
@@ -219,16 +257,19 @@ def check_interception(config):
     step('the installed КРОТ gets its helper from the service')
     cli(config, 'background')
     wait(lambda: attached(config), 'helper attached to the background КРОТ')
-    owners = helpers()
+    owners = helper_owners()
     assert owners and all(owner == 'SYSTEM' for owner in owners), owners
 
 
 def check_stopped(config):
+    step('stop the background КРОТ and wait for its interception helper')
     cli(config, 'stop')
-    wait(lambda: not helpers(), 'helper ends with the background КРОТ', 30)
+    pids = HELPER_PROCESSES + ' | Select-Object -ExpandProperty ProcessId | ConvertTo-Json -Compress'
+    wait(lambda: not powershell(pids), 'helper ends with the background КРОТ', 30)
 
 
 def upgrade_running(log, upgrade, config, directory=INSTALL):
+    step(f'wait for running КРОТ from {directory}')
     background = subprocess.Popen([str(directory / 'krot.exe'), '--config', str(config), 'serve'],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -241,7 +282,7 @@ def upgrade_running(log, upgrade, config, directory=INSTALL):
     finally:
         if background.poll() is None:
             background.kill()
-            background.wait()
+            background.wait(timeout=EXIT_TIMEOUT)
 
 
 def main():
@@ -272,7 +313,7 @@ def main():
     (INSTALL / 'krot.exe').write_bytes(stale.read_bytes())
     for name in ('README.txt', 'krot.ico', 'LICENSE'):
         (INSTALL / name).write_text('portable copy', encoding='utf-8')
-    subprocess.run(['icacls', str(INSTALL), '/grant', '*S-1-5-32-545:(OI)(CI)M'], check=True, capture_output=True)
+    run_captured(['icacls', str(INSTALL), '/grant', '*S-1-5-32-545:(OI)(CI)M'], check=True)
     portable = subprocess.Popen([str(INSTALL / 'krot.exe'), '-n', '600', '127.0.0.1'],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -283,11 +324,13 @@ def main():
     finally:
         if portable.poll() is None:
             portable.kill()
+            portable.wait(timeout=EXIT_TIMEOUT)
     assert sha256(INSTALL / 'krot.exe') != sha256(stale), 'the portable krot.exe stayed in place'
     check_no_reboot(work / 'install.log')
     assert sorted(path.name for path in INSTALL.iterdir()) == sorted(FILES), list(INSTALL.iterdir())
     check_installed(args.version)
     check_interception(config)
+    step('enable autostart and register test tasks')
     cli(config, 'autostart', 'enable')
     assert run_values(), 'autostart did not create a Run value'
     create_task(own_task, installed)
@@ -311,10 +354,9 @@ def main():
     assert not as_list(run_values()), 'Run values remain'
     assert not task_exists(own_task), 'the logon task of the installed copy remains'
     assert task_exists(foreign_task), 'the task of another copy was removed'
-    subprocess.run(['schtasks', '/delete', '/tn', foreign_task, '/f'], check=True, capture_output=True)
+    run_captured(['schtasks', '/delete', '/tn', foreign_task, '/f'], check=True)
     assert not krot_processes(), krot_processes()
-    rules = subprocess.run(['netsh', 'advfirewall', 'firewall', 'show', 'rule', 'name=KROT-service-relay'],
-                           capture_output=True, check=False)
+    rules = run_captured(['netsh', 'advfirewall', 'firewall', 'show', 'rule', 'name=KROT-service-relay'])
     assert rules.returncode != 0, 'firewall rules of the service remain'
 
     step('upgrade from a custom installation folder to the default folder')
