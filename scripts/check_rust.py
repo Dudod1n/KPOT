@@ -1106,6 +1106,42 @@ class RustIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snapshot['links'][tunnel.id]['reconnects'], 0)
             self.assertEqual(len(proxy.connections), 1)
 
+    async def test_local_reconnect_rejects_connections_while_waiting_for_host_key(self):
+        originals = [await self.server(), await self.server()]
+        tunnels = [self.tunnel(server, kind=kind) for server, kind in zip(originals, ('L', 'D'))]
+        for tunnel in tunnels:
+            tunnel.name = tunnel.kind
+            tunnel.reconnect = True
+        await self.start(Config(tunnels=tunnels))
+        for tunnel, original in zip(tunnels, originals):
+            with self.subTest(kind=tunnel.kind):
+                server_port = original.get_port()
+                await self.request('start', tunnel.id)
+                first = await self.wait(tunnel)
+                original.close()
+                for connection in list(self.connections):
+                    connection.abort()
+                await original.wait_closed()
+                await self.server(port=server_port)
+                pending = await self.pending(tunnel, 'hostchanged')
+
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection('127.0.0.1', first['port']), 2)
+                try:
+                    try:
+                        self.assertEqual(await asyncio.wait_for(reader.read(1), 2), b'')
+                    except ConnectionResetError:
+                        pass  # A reset is also a prompt rejection on Windows.
+                finally:
+                    writer.close()
+                    with contextlib.suppress(ConnectionResetError):
+                        await writer.wait_closed()
+                await self.request('answer', {'id': pending['id'], 'value': True})
+                ready = await self.wait(tunnel)
+                self.assertEqual(ready['port'], first['port'])
+                await self.exchange(first['port'], socks=tunnel.kind == 'D')
+                await self.request('stop', tunnel.id)
+
     async def test_network_reconnect_reuses_memory_password(self):
         server = await self.server(password='memory-password')
         tunnel = self.tunnel(server)

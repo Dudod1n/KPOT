@@ -48,8 +48,15 @@ impl<'a> Forwarding<'a> {
     pub(super) async fn run(&mut self, attempt: &mut Attempt) -> Result<(), Problem> {
         let tunnel = self.tunnel;
         let requested_port = self.restore_remote_port.take().unwrap_or(tunnel.port);
-        let mut remote =
-            RemoteForward::connect(self.manager, tunnel, attempt, self.credentials, true).await?;
+        let mut remote = self
+            .reject_while(RemoteForward::connect(
+                self.manager,
+                tunnel,
+                attempt,
+                self.credentials,
+                true,
+            ))
+            .await?;
         let mut connection = session(attempt)?;
         let port = if tunnel.kind == "R" {
             RemoteForward::listen(&remote.expected, tunnel, &connection, requested_port).await?
@@ -261,6 +268,44 @@ impl<'a> Forwarding<'a> {
                 }
             }
         }
+    }
+
+    /// Keep ownership of the chosen L/D port across reconnects, but never queue a client
+    /// behind SSH authentication. There is no listener to maintain before a first connection.
+    pub(super) async fn reject_while<T>(&self, operation: impl Future<Output = T>) -> T {
+        let Some(listener) = &self.listener else {
+            return operation.await;
+        };
+        tokio::pin!(operation);
+        let mut backoff = AcceptBackoff::default();
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut operation => break result,
+                accepted = listener.accept(), if backoff.ready() => {
+                    if accepted.is_err() {
+                        backoff.failed();
+                    } else {
+                        backoff.succeeded();
+                    }
+                }
+                _ = tokio::time::sleep_until(backoff.resume_at()), if !backoff.ready() => {
+                    backoff.resume();
+                }
+            }
+        };
+        // Flush clients already queued when the operation finished. Mio's default TCP backlog
+        // is 128 on our platforms. Cap the drain so new arrivals cannot delay readiness or stop.
+        tokio::task::unconstrained(std::future::poll_fn(|cx| {
+            for _ in 0..256 {
+                if !matches!(listener.poll_accept(cx), Poll::Ready(Ok(_))) {
+                    break;
+                }
+            }
+            Poll::Ready(())
+        }))
+        .await;
+        result
     }
 
     pub(super) fn restoring_remote(&self) -> bool {

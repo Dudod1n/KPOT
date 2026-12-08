@@ -671,7 +671,7 @@ impl Manager {
                 }
             };
             self.0.state.lock().await.health.remove(&tunnel.id);
-            attempt.cleanup().await;
+            forwarding.reject_while(attempt.cleanup()).await;
             if attempt.started {
                 delay = 1;
             }
@@ -691,7 +691,10 @@ impl Manager {
                 None,
             )
             .await;
-            tokio::select! { _ = cancel.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(delay)) => {} }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = forwarding.reject_while(tokio::time::sleep(Duration::from_secs(delay))) => {}
+            }
             delay = (delay * 2).min(30);
         }
         drop(forwarding);
