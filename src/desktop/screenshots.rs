@@ -469,7 +469,7 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             "07-logs",
             Box::new(|app| {
                 base(app, 0, 0);
-                app.dialog = Some(Dialog::Logs("db".into()));
+                app.dialog = Some(Dialog::Logs(LogTarget::Tunnel("db".into())));
             }),
         ),
         (

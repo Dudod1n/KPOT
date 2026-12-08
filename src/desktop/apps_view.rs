@@ -408,7 +408,7 @@ impl Desktop {
     fn app_detail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rule: &AppRule, pal: &Pal) {
         let state = self.app_state(rule).to_owned();
         let (label, tone) = app_state_label(&state);
-        let (tunnel, runtime) = self
+        let (tunnel, (connections, total)) = self
             .snapshot
             .as_ref()
             .map(|snapshot| {
@@ -419,11 +419,14 @@ impl Desktop {
                         .iter()
                         .find(|tunnel| tunnel.id == rule.tunnel_id)
                         .cloned(),
-                    snapshot.app_runtimes.get(&rule.id).cloned(),
+                    snapshot
+                        .app_runtimes
+                        .get(&rule.id)
+                        .map(|runtime| (runtime.connections, runtime.total))
+                        .unwrap_or_default(),
                 )
             })
             .unwrap_or_default();
-        let runtime = runtime.unwrap_or_default();
         let totals = self
             .snapshot
             .as_ref()
@@ -435,7 +438,12 @@ impl Desktop {
         } else {
             AppTraffic::default()
         };
-        style::caps(ui, "На участке · правило", pal.dim);
+        ui.horizontal_wrapped(|ui| {
+            style::caps(ui, "На участке · правило", pal.dim);
+            if ui.add(style::secondary("L Журнал", pal)).clicked() {
+                self.dialog = Some(Dialog::Logs(LogTarget::App(rule.id.clone())));
+            }
+        });
         ui.label(
             RichText::new(&rule.name)
                 .family(style::bold())
@@ -524,7 +532,7 @@ impl Desktop {
                 ));
             ui.weak(format!(
                 "TCP: {} активных · {} попыток с запуска перехвата",
-                compact_count(runtime.connections), compact_count(runtime.total),
+                compact_count(connections), compact_count(total),
             ));
             self.rule_udp(ui, ctx, rule, tunnel.as_ref(), pal);
         });
@@ -570,14 +578,6 @@ impl Desktop {
                 });
             }
         });
-        ui.add_space(12.0);
-        style::caps(ui, "Журнал", pal.dim);
-        if runtime.logs.is_empty() {
-            ui.label(RichText::new("Записей пока нет.").color(pal.dim));
-        }
-        for line in &runtime.logs {
-            log_line(ui, line, pal);
-        }
     }
 }
 
