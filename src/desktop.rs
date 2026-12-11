@@ -340,13 +340,13 @@ pub(crate) fn configure(ctx: &egui::Context, theme: &str) {
 
 fn state_label(state: &str) -> (&'static str, Tone) {
     match state {
-        "running" => ("↟ Работает", Tone::Ok),
-        "connecting" => ("◷ Подключение…", Tone::Warn),
-        "reconnecting" => ("◷ Восстановление…", Tone::Warn),
-        "waiting" => ("! Нужно ваше участие", Tone::Warn),
-        "error" => ("! Ошибка", Tone::Error),
-        "stopped" => ("○ Остановлен", Tone::Dim),
-        _ => ("◌ Создан", Tone::Dim),
+        "running" => ("Работает", Tone::Ok),
+        "connecting" => ("Подключение…", Tone::Warn),
+        "reconnecting" => ("Восстановление…", Tone::Warn),
+        "waiting" => ("Нужно ваше участие", Tone::Warn),
+        "error" => ("Ошибка", Tone::Error),
+        "stopped" => ("Остановлен", Tone::Dim),
+        _ => ("Создан", Tone::Dim),
     }
 }
 
@@ -1315,11 +1315,7 @@ impl Desktop {
                 .unwrap_or("idle")
         }
     }
-    /// Milliseconds since start for animations, or `None` when «Анимация кротов» is off.
-    /// Whether blinking lights are lit now; always lit when motion is off.
-    fn blink_on(&self) -> bool {
-        self.anim_ms().is_none_or(|ms| ms / 600 % 2 == 0)
-    }
+    /// Milliseconds since start when interface animation is enabled.
     fn anim_ms(&self) -> Option<u128> {
         self.snapshot
             .as_ref()
@@ -1776,9 +1772,9 @@ impl Desktop {
     fn summary(&mut self, ctx: &egui::Context, pal: &Pal) {
         let apps = self.view == View::Apps;
         let (lamps, running) = if apps {
-            self.app_lamps(pal)
+            self.app_lamps()
         } else {
-            self.tunnel_lamps(pal)
+            self.tunnel_lamps()
         };
         let total = lamps.len();
         // The same group the «Ждут» / «Без туннеля» filter shows, so both numbers agree.
@@ -1786,7 +1782,7 @@ impl Desktop {
             .iter()
             .filter(|lamp| lamp.group == Group::Attention)
             .count();
-        let blink_on = self.blink_on();
+        let motion_ms = self.anim_ms();
         let mut refiltered = false;
         egui::TopBottomPanel::top("summary")
             .frame(
@@ -1800,7 +1796,7 @@ impl Desktop {
                 ui.horizontal_wrapped(|ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     if total > 0 {
-                        style::lamps(ui, &lamps, blink_on, pal);
+                        style::lamps(ui, &lamps, motion_ms, pal);
                         ui.add_space(6.0);
                     }
                     ui.label(
@@ -1814,13 +1810,13 @@ impl Desktop {
                         .color(pal.ink),
                     );
                     if waiting > 0 {
-                        ui.label(
-                            RichText::new(if apps {
-                                format!("! Без туннеля: {waiting}")
+                        ui.colored_label(
+                            pal.warn,
+                            if apps {
+                                format!("Без туннеля: {waiting}")
                             } else {
-                                format!("! Ждут участия: {waiting}")
-                            })
-                            .color(pal.warn),
+                                format!("Ждут участия: {waiting}")
+                            },
                         );
                     }
                 });
@@ -1895,7 +1891,7 @@ impl Desktop {
             _ => Group::Off,
         }
     }
-    fn tunnel_lamps(&self, pal: &Pal) -> (Vec<style::Lamp>, usize) {
+    fn tunnel_lamps(&self) -> (Vec<style::Lamp>, usize) {
         let Some(snapshot) = &self.snapshot else {
             return (Vec::new(), 0);
         };
@@ -1906,12 +1902,10 @@ impl Desktop {
             .iter()
             .map(|tunnel| {
                 let state = self.state(tunnel);
-                let (label, color) = state_label(state);
+                let (label, tone) = state_label(state);
                 running += usize::from(state == "running");
                 style::Lamp {
-                    color: tone_of(pal, color),
-                    filled: !matches!(state, "stopped" | "idle"),
-                    blink: matches!(state, "waiting" | "connecting" | "reconnecting"),
+                    tone,
                     selected: self.selected.as_ref() == Some(&tunnel.id)
                         && self.tunnel_in_filter(tunnel),
                     name: format!("{}: {label}", tunnel.name),
@@ -1955,8 +1949,8 @@ impl Desktop {
                 for tunnel in &tunnels {
                     let state = self.state(tunnel).to_owned();
                     let selected = self.selected.as_ref() == Some(&tunnel.id);
-                    let (label, color) = state_label(&state);
-                    let color = tone_of(pal, color);
+                    let (label, tone) = state_label(&state);
+                    let color = tone_of(pal, tone);
                     let busy = self.busy_tunnels.contains(&tunnel.id);
                     let row = list_row(
                         ui,
@@ -1967,7 +1961,8 @@ impl Desktop {
                         &tunnel.name,
                         &tunnel.route(),
                         label,
-                        color,
+                        tone,
+                        self.anim_ms(),
                         |ui| {
                             ui.add_enabled_ui(!busy, |ui| {
                                 style::lever(
@@ -2007,8 +2002,8 @@ impl Desktop {
     }
     fn detail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tunnel: &Tunnel, pal: &Pal) {
         let state = self.state(tunnel).to_owned();
-        let (label, color) = state_label(&state);
-        let color = tone_of(pal, color);
+        let (label, tone) = state_label(&state);
+        let color = tone_of(pal, tone);
         let runtime = self
             .snapshot
             .as_ref()
@@ -2063,7 +2058,13 @@ impl Desktop {
             })
             .color(pal.dim),
         );
-        ui.label(RichText::new(label).family(style::bold()).color(color));
+        style::status_label(
+            ui,
+            RichText::new(label).family(style::bold()),
+            tone,
+            self.anim_ms(),
+            pal,
+        );
         ui.add_space(6.0);
         let listen = format!(
             "{}:{}",
@@ -2775,7 +2776,7 @@ impl Desktop {
             );
         });
         ui.add_space(8.0);
-        let blink_on = self.blink_on();
+        let motion_ms = self.anim_ms();
         egui::ScrollArea::vertical()
             .max_height((max_height - if small { 200.0 } else { 300.0 }).max(70.0))
             .show(ui, |ui| {
@@ -2784,7 +2785,7 @@ impl Desktop {
                     let (label, tone) = if tunnel.enabled {
                         state_label(&state)
                     } else {
-                        ("○ Выключен при запуске", Tone::Dim)
+                        ("Выключен при запуске", Tone::Dim)
                     };
                     let color = tone_of(&pal, tone);
                     let selected = self.selected.as_ref() == Some(&tunnel.id);
@@ -2801,27 +2802,6 @@ impl Desktop {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                let (dot, _) = ui.allocate_exact_size(
-                                    egui::vec2(18.0, 18.0),
-                                    egui::Sense::hover(),
-                                );
-                                let blinking = matches!(
-                                    state.as_str(),
-                                    "connecting" | "reconnecting" | "waiting"
-                                );
-                                let shown = if blinking && !blink_on {
-                                    color.gamma_multiply(0.3)
-                                } else {
-                                    color
-                                };
-                                if tunnel.enabled && !matches!(state.as_str(), "stopped" | "idle") {
-                                    ui.painter().circle_filled(dot.center(), 7.0, shown);
-                                }
-                                ui.painter().circle_stroke(
-                                    dot.center(),
-                                    7.0,
-                                    Stroke::new(2.0_f32, shown),
-                                );
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     ui.label(
@@ -2856,7 +2836,13 @@ impl Desktop {
                                             self.selected = Some(tunnel.id.clone());
                                             action = DialogAction::Resolve(tunnel.id.clone());
                                         }
-                                        ui.label(RichText::new(label).color(color));
+                                        style::status_label(
+                                            ui,
+                                            RichText::new(label),
+                                            tone,
+                                            motion_ms,
+                                            &pal,
+                                        );
                                     },
                                 );
                             });
@@ -3544,7 +3530,8 @@ fn list_row(
     name: &str,
     detail: &str,
     status: &str,
-    color: Color32,
+    tone: Tone,
+    motion_ms: Option<u128>,
     lever: impl FnOnce(&mut egui::Ui) -> bool,
 ) -> Row {
     let mut lever_clicked = false;
@@ -3598,7 +3585,7 @@ fn list_row(
                         )
                         .truncate(),
                     );
-                    ui.add(egui::Label::new(RichText::new(status).size(14.0).color(color)).wrap());
+                    style::status_label(ui, RichText::new(status).size(14.0), tone, motion_ms, pal);
                 },
             );
         });
@@ -6151,7 +6138,7 @@ mod tests {
         configure(&ctx, "dark");
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             ctx.fonts_mut(|fonts| {
-                let text = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя_()[]/#\\.<>-↟◷◌○●◐!→←↑↓«»·…—×┌─┐│└┬┘";
+                let text = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя_()[]/#\\.<>-●◐!→←↑↓«»·…—×┌─┐│└┬┘";
                 for font in [
                     egui::FontId::monospace(14.0),
                     egui::FontId::proportional(15.0),
@@ -6621,10 +6608,10 @@ mod tests {
         app.initialized = true;
         app.view = View::Apps;
         for (state, label) in [
-            ("running", "↟ Работает"),
-            ("stopped", "○ Остановлено"),
-            ("orphan", "! Туннель удалён"),
-            ("unavailable", "◌ Перехват недоступен"),
+            ("running", "Работает"),
+            ("stopped", "Остановлено"),
+            ("orphan", "Туннель удалён"),
+            ("unavailable", "Перехват недоступен"),
         ] {
             let mut snapshot = app_snapshot(state);
             if state == "unavailable" {
@@ -6884,13 +6871,35 @@ mod tests {
         configure(&ctx, "dark");
         let mut app = Desktop::new(None, true);
         app.initialized = true;
-        let mut snapshot = long_list();
+        let mut snapshot = lists_with_filterable_rows();
         snapshot.runtimes.get_mut("t1").unwrap().state = "error".into();
         app.snapshot = Some(snapshot);
         app.deferred.insert("p11".into());
-        let output = render(&mut app, &ctx, [1000.0, 800.0]);
-        assert!(text_rect(&output, "! Ждут участия: 2").is_some());
-        assert!(text_rect(&output, "Ждут · 2").is_some());
+
+        for (view, total, waiting, filter) in [
+            (
+                View::Tunnels,
+                "РАБОТАЮТ 6 ИЗ 12",
+                "Ждут участия: 2",
+                "Ждут · 2",
+            ),
+            (
+                View::Apps,
+                "ЧЕРЕЗ ТУННЕЛЬ 2 ИЗ 10",
+                "Без туннеля: 2",
+                "Без туннеля · 2",
+            ),
+        ] {
+            app.view = view;
+            for size in [[700.0, 500.0], [1000.0, 800.0], [1280.0, 720.0]] {
+                let output = render(&mut app, &ctx, size);
+                let total = text_rect(&output, total).expect("Summary total is visible");
+                let count = text_rect(&output, waiting).expect("Summary count is visible");
+                assert!(count.left() >= total.right() && count.right() <= size[0] - 20.0);
+                assert!(total.y_range().contains(count.center().y));
+                assert!(text_rect(&output, filter).is_some());
+            }
+        }
     }
     #[test]
     fn switched_on_rule_without_interception_is_without_tunnel() {
@@ -6935,9 +6944,7 @@ mod tests {
         configure(&ctx, "dark");
         let lamps: Vec<style::Lamp> = (0..300)
             .map(|index| style::Lamp {
-                color: Color32::GREEN,
-                filled: true,
-                blink: false,
+                tone: Tone::Ok,
                 selected: false,
                 name: format!("{index}"),
                 group: Group::Live,
@@ -6945,14 +6952,14 @@ mod tests {
             .collect();
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                style::lamps(ui, &lamps, true, &style::pal(ctx));
+                style::lamps(ui, &lamps, None, &style::pal(ctx));
             });
         });
         let bar = output
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(rect) if rect.fill == Color32::GREEN => Some(rect.rect),
+                egui::Shape::Rect(rect) if rect.fill == GREEN => Some(rect.rect),
                 _ => None,
             })
             .collect::<Vec<_>>();

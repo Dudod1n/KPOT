@@ -1,10 +1,10 @@
 //! Shared look from the accepted mock-up: fonts, colours, buttons, cards, dialogs and the mole.
-use super::{AMBER, CYAN, DIM, GREEN, INK, Palette, RED, palette_id};
+use super::{AMBER, CYAN, DIM, GREEN, INK, Palette, RED, Tone, palette_id, tone_of};
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, TextFormat, Vec2, text::LayoutJob,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 const SANS: &str = "MedeoSans-Regular";
 const SANS_BOLD: &str = "MedeoSans-Bold";
@@ -54,7 +54,7 @@ pub(super) fn sync_fonts(ctx: &egui::Context) {
     }
 }
 
-/// Medeo first; the default egui fonts stay behind it for glyphs Medeo lacks (↟ ◷ ◐ …).
+/// Medeo first; the default egui fonts stay behind it for glyphs Medeo lacks (◐ …).
 pub(super) fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     for (name, bytes) in [
@@ -340,42 +340,110 @@ pub(super) fn lever(
     response
 }
 
+const STATUS_FRAME_TIME: Duration = Duration::from_millis(32);
+
+fn status_period_ms(tone: Tone) -> Option<u128> {
+    match tone {
+        Tone::Warn => Some(1_600),
+        Tone::Error => Some(600),
+        Tone::Ok | Tone::Dim => None,
+    }
+}
+
+fn status_color(tone: Tone, motion_ms: Option<u128>, pal: &Pal) -> Color32 {
+    let color = tone_of(pal, tone);
+    if let (Some(period), Some(at)) = (status_period_ms(tone), motion_ms) {
+        let angle = std::f32::consts::TAU * (at % period) as f32 / period as f32;
+        color.gamma_multiply(0.65 + 0.35 * angle.cos())
+    } else {
+        color
+    }
+}
+
+fn status_repaint(
+    ui: &egui::Ui,
+    rect: Rect,
+    motion_ms: Option<u128>,
+    mut tones: impl Iterator<Item = Tone>,
+) {
+    if motion_ms.is_some()
+        && ui.is_rect_visible(rect)
+        && !ui.input(|input| input.viewport().minimized.unwrap_or(false))
+        && tones.any(|tone| status_period_ms(tone).is_some())
+    {
+        ui.ctx().request_repaint_after(STATUS_FRAME_TIME);
+    }
+}
+
+fn paint_status_dot(
+    ui: &egui::Ui,
+    center: Pos2,
+    radius: f32,
+    tone: Tone,
+    motion_ms: Option<u128>,
+    pal: &Pal,
+) {
+    let color = status_color(tone, motion_ms, pal);
+    if tone == Tone::Dim {
+        ui.painter()
+            .circle_stroke(center, radius, Stroke::new(1.5_f32, color));
+    } else {
+        ui.painter().circle_filled(center, radius, color);
+    }
+}
+
+/// The round status mark, with an outline reserved for inactive states.
+fn status_dot(ui: &mut egui::Ui, tone: Tone, motion_ms: Option<u128>, pal: &Pal) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+    paint_status_dot(ui, rect.center(), 4.0, tone, motion_ms, pal);
+    status_repaint(ui, rect, motion_ms, std::iter::once(tone));
+}
+
+/// Keep the text beside the mark, so the state is readable without its colour or animation.
+pub(super) fn status_label(
+    ui: &mut egui::Ui,
+    text: RichText,
+    tone: Tone,
+    motion_ms: Option<u128>,
+    pal: &Pal,
+) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 0.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            status_dot(ui, tone, motion_ms, pal);
+            ui.add(egui::Label::new(text.color(tone_of(pal, tone))).wrap());
+        },
+    );
+}
+
 /// One state light of the summary line.
 #[derive(Clone)]
 pub(super) struct Lamp {
-    pub color: Color32,
-    pub filled: bool,
-    pub blink: bool,
+    pub tone: Tone,
     pub selected: bool,
     pub name: String,
     pub group: super::Group,
 }
 
 /// Up to eight round lights; beyond that one bar of equal sectors in list order.
-pub(super) fn lamps(ui: &mut egui::Ui, lamps: &[Lamp], blink_on: bool, pal: &Pal) {
-    let visible = |lamp: &Lamp| !lamp.blink || blink_on;
+pub(super) fn lamps(ui: &mut egui::Ui, lamps: &[Lamp], motion_ms: Option<u128>, pal: &Pal) {
     if lamps.len() <= LONG_LIST {
         let size = Vec2::new(lamps.len() as f32 * 26.0, 22.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+        status_repaint(ui, rect, motion_ms, lamps.iter().map(|lamp| lamp.tone));
         for (index, lamp) in lamps.iter().enumerate() {
             let center = Pos2::new(rect.left() + 11.0 + index as f32 * 26.0, rect.center().y);
-            let color = if visible(lamp) {
-                lamp.color
-            } else {
-                lamp.color.gamma_multiply(0.3)
-            };
-            if lamp.filled {
-                ui.painter().circle_filled(center, 8.0, color);
-            }
-            ui.painter()
-                .circle_stroke(center, 8.0, Stroke::new(2.0_f32, color));
+            paint_status_dot(ui, center, 8.0, lamp.tone, motion_ms, pal);
         }
-        hover_lamp(&response, lamps, |pos| {
+        hover_lamp(&response, lamps, motion_ms, pal, |pos| {
             ((pos.x - rect.left()) / 26.0).floor() as usize
         });
         return;
     }
     let (rect, response) = ui.allocate_exact_size(Vec2::new(260.0, 22.0), Sense::hover());
+    status_repaint(ui, rect, motion_ms, lamps.iter().map(|lamp| lamp.tone));
     ui.painter().rect(
         rect,
         4,
@@ -398,12 +466,10 @@ pub(super) fn lamps(ui: &mut egui::Ui, lamps: &[Lamp], blink_on: bool, pal: &Pal
             Pos2::new(left, inner.top()),
             Vec2::new(width, inner.height()),
         );
-        let color = if !lamp.filled {
+        let color = if lamp.tone == Tone::Dim {
             pal.line
-        } else if visible(lamp) {
-            lamp.color
         } else {
-            lamp.color.gamma_multiply(0.3)
+            status_color(lamp.tone, motion_ms, pal)
         };
         ui.painter().rect_filled(sector, 2, color);
         if lamp.selected {
@@ -415,16 +481,44 @@ pub(super) fn lamps(ui: &mut egui::Ui, lamps: &[Lamp], blink_on: bool, pal: &Pal
             );
         }
     }
-    hover_lamp(&response, lamps, |pos| {
+    hover_lamp(&response, lamps, motion_ms, pal, |pos| {
         ((pos.x - inner.left()) / (width + gap)).floor() as usize
     });
 }
 
-fn hover_lamp(response: &egui::Response, lamps: &[Lamp], index: impl Fn(Pos2) -> usize) {
+#[cfg(test)]
+#[test]
+fn status_pulses_only_when_motion_is_enabled_and_errors_pulse_faster() {
+    let pal = pal(&egui::Context::default());
+    for (tone, color) in [(Tone::Ok, pal.ok), (Tone::Dim, pal.dim)] {
+        for at in [None, Some(100), Some(300), Some(800)] {
+            assert_eq!(status_color(tone, at, &pal), color);
+        }
+    }
+    for (tone, color) in [(Tone::Warn, pal.warn), (Tone::Error, pal.error)] {
+        assert_eq!(status_color(tone, None, &pal), color);
+        let half_period = status_period_ms(tone).unwrap() / 2;
+        let dimmed = status_color(tone, Some(half_period), &pal).a();
+        let midway = status_color(tone, Some(half_period / 2), &pal).a();
+        assert!(dimmed < midway && midway < color.a());
+        assert_eq!(status_color(tone, Some(half_period * 2), &pal), color);
+    }
+    assert!(status_period_ms(Tone::Error) < status_period_ms(Tone::Warn));
+}
+
+fn hover_lamp(
+    response: &egui::Response,
+    lamps: &[Lamp],
+    motion_ms: Option<u128>,
+    pal: &Pal,
+    index: impl Fn(Pos2) -> usize,
+) {
     if let Some(pos) = response.hover_pos()
         && let Some(lamp) = lamps.get(index(pos))
     {
-        response.clone().on_hover_text(&lamp.name);
+        response.clone().on_hover_ui(|ui| {
+            status_label(ui, RichText::new(&lamp.name), lamp.tone, motion_ms, pal);
+        });
     }
 }
 

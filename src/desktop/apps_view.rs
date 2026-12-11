@@ -67,16 +67,16 @@ impl AppForm {
 
 pub(super) fn app_state_label(state: &str) -> (&'static str, Tone) {
     match state {
-        "running" => ("↟ Работает", Tone::Ok),
-        "blocked" => ("! Туннель не работает, сеть приложения закрыта", Tone::Warn),
-        "direct" => ("! Туннель не работает, трафик идёт напрямую", Tone::Warn),
-        "orphan" => ("! Туннель удалён", Tone::Error),
+        "running" => ("Работает", Tone::Ok),
+        "blocked" => ("Туннель не работает, сеть приложения закрыта", Tone::Warn),
+        "direct" => ("Туннель не работает, трафик идёт напрямую", Tone::Warn),
+        "orphan" => ("Туннель удалён", Tone::Error),
         "elevation" => (
-            "! Нужны права администратора, трафик идёт напрямую",
+            "Нужны права администратора, трафик идёт напрямую",
             Tone::Warn,
         ),
-        "unavailable" => ("◌ Перехват недоступен", Tone::Dim),
-        _ => ("○ Остановлено", Tone::Dim),
+        "unavailable" => ("Перехват недоступен", Tone::Dim),
+        _ => ("Остановлено", Tone::Dim),
     }
 }
 
@@ -201,7 +201,7 @@ impl Desktop {
         }
     }
     /// State lights of the rules and the number going through a tunnel.
-    pub(super) fn app_lamps(&self, pal: &Pal) -> (Vec<style::Lamp>, usize) {
+    pub(super) fn app_lamps(&self) -> (Vec<style::Lamp>, usize) {
         let Some(snapshot) = &self.snapshot else {
             return (Vec::new(), 0);
         };
@@ -211,12 +211,10 @@ impl Desktop {
             .iter()
             .map(|rule| {
                 let state = self.app_state(rule);
-                let (label, color) = app_state_label(state);
+                let (label, tone) = app_state_label(state);
                 running += usize::from(state == "running");
                 style::Lamp {
-                    color: tone_of(pal, color),
-                    filled: !matches!(state, "stopped" | "unavailable"),
-                    blink: matches!(state, "blocked" | "direct" | "elevation"),
+                    tone,
                     selected: self.selected_app.as_ref() == Some(&rule.id)
                         && self.app_in_filter(rule),
                     name: format!("{}: {label}", rule.name),
@@ -260,8 +258,8 @@ impl Desktop {
                 for rule in &rules {
                     let state = self.app_state(rule).to_owned();
                     let selected = self.selected_app.as_ref() == Some(&rule.id);
-                    let (label, color) = app_state_label(&state);
-                    let color = tone_of(pal, color);
+                    let (label, tone) = app_state_label(&state);
+                    let color = tone_of(pal, tone);
                     let tunnel = self
                         .snapshot
                         .as_ref()
@@ -291,7 +289,8 @@ impl Desktop {
                         &rule.name,
                         &format!("→ {tunnel}"),
                         label,
-                        color,
+                        tone,
+                        self.anim_ms(),
                         |ui| {
                             ui.add_enabled_ui(!busy, |ui| {
                                 style::lever(
@@ -412,8 +411,7 @@ impl Desktop {
     }
     fn app_detail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rule: &AppRule, pal: &Pal) {
         let state = self.app_state(rule).to_owned();
-        let (label, color) = app_state_label(&state);
-        let color = tone_of(pal, color);
+        let (label, tone) = app_state_label(&state);
         let (tunnel, runtime) = self
             .snapshot
             .as_ref()
@@ -459,7 +457,7 @@ impl Desktop {
         );
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(label).family(style::bold()).color(color));
+            style::status_label(ui, RichText::new(label).family(style::bold()), tone, self.anim_ms(), pal);
             ui.label(RichText::new(speed.combined().rate_text()).family(style::bold()))
                 .on_hover_text(format!(
                     "Скорость перехваченного трафика. ↑ от приложения, ↓ к приложению.\nTCP {}\nUDP {}",
@@ -507,17 +505,20 @@ impl Desktop {
             ui.set_width(ui.available_width());
             match &tunnel {
                 Some(tunnel) => {
-                    let (tunnel_label, _) = state_label(self.state(tunnel));
-                    ui.label(
-                        RichText::new(format!(
-                            "Туннель: {} · {} · {}:{} · {}",
-                            tunnel.name, tunnel.kind, tunnel.bind, tunnel.port, tunnel_label
-                        ))
-                        .monospace(),
-                    );
+                    let (tunnel_label, tunnel_tone) = state_label(self.state(tunnel));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Туннель: {} · {} · {}:{}",
+                                tunnel.name, tunnel.kind, tunnel.bind, tunnel.port
+                            ))
+                            .monospace(),
+                        );
+                        style::status_label(ui, RichText::new(tunnel_label).monospace(), tunnel_tone, self.anim_ms(), pal);
+                    });
                 }
                 None => {
-                    ui.colored_label(pal.error, "Туннель: удалён");
+                    style::status_label(ui, RichText::new("Туннель удалён"), Tone::Error, self.anim_ms(), pal);
                 }
             }
             ui.weak(format!("Объём: {}", totals.combined().volume_text()))
