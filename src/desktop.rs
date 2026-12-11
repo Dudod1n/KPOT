@@ -503,12 +503,17 @@ enum View {
     Apps,
 }
 
+enum LogTarget {
+    Tunnel(String),
+    App(String),
+}
+
 enum Dialog {
     Form(Box<TunnelForm>),
     AppForm(Box<AppForm>),
     Settings(SettingsDraft),
     Prompt(Box<PromptDialog>),
-    Logs(String),
+    Logs(LogTarget),
     Help,
     About,
     Splash,
@@ -1556,6 +1561,9 @@ impl Desktop {
                 if pressed(Key::E) {
                     self.dialog = Some(Dialog::AppForm(Box::new(AppForm::new(Some(rule.clone())))));
                 }
+                if pressed(Key::L) {
+                    self.dialog = Some(Dialog::Logs(LogTarget::App(rule.id.clone())));
+                }
                 if pressed(Key::Delete) {
                     self.confirm = Some(Confirm::DeleteApp {
                         id: rule.id,
@@ -1576,7 +1584,7 @@ impl Desktop {
                 )))));
             }
             if pressed(Key::L) {
-                self.dialog = Some(Dialog::Logs(tunnel.id.clone()));
+                self.dialog = Some(Dialog::Logs(LogTarget::Tunnel(tunnel.id.clone())));
             }
             if pressed(Key::Delete) {
                 self.confirm = Some(Confirm::Delete {
@@ -1826,7 +1834,7 @@ impl Desktop {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    if total > style::LONG_LIST {
+                    let hint = if total > style::LONG_LIST {
                         let filter = if apps {
                             &mut self.app_filter
                         } else {
@@ -1859,16 +1867,14 @@ impl Desktop {
                                 refiltered = true;
                             }
                         }
+                        apps.then_some("L Журнал")
+                    } else if apps {
+                        Some("↑ ↓ Выбор · Space Вкл / выкл · L Журнал · 1 2 Вкладки")
                     } else {
-                        ui.label(
-                            RichText::new(if apps {
-                                "↑ ↓ Выбор · Space Вкл / выкл · 1 2 Вкладки"
-                            } else {
-                                "↑ ↓ Выбор · Space Пуск / стоп · Enter Запрос · L Журнал"
-                            })
-                            .size(13.0)
-                            .color(pal.dim),
-                        );
+                        Some("↑ ↓ Выбор · Space Пуск / стоп · Enter Запрос · L Журнал")
+                    };
+                    if let Some(hint) = hint {
+                        ui.label(RichText::new(hint).size(13.0).color(pal.dim));
                     }
                 });
             });
@@ -2224,7 +2230,7 @@ impl Desktop {
                 self.toggle(ctx, tunnel);
             }
             if ui.add(style::secondary("L Журнал", pal)).clicked() {
-                self.dialog = Some(Dialog::Logs(tunnel.id.clone()));
+                self.dialog = Some(Dialog::Logs(LogTarget::Tunnel(tunnel.id.clone())));
             }
             if ui.add(style::secondary("E Изменить", pal)).clicked() {
                 self.dialog = Some(Dialog::Form(Box::new(TunnelForm::new(Some(
@@ -2385,22 +2391,28 @@ impl Desktop {
                 Dialog::Prompt(prompt) => {
                     action = prompt_view(ui, ctx, prompt, max_height, &pal);
                 }
-                Dialog::Logs(id) => {
+                Dialog::Logs(target) => {
                     ui.set_height(log_size.y);
-                    let tunnel = self
-                        .snapshot
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.config.tunnels.iter().find(|t| &t.id == id));
+                    let snapshot = self.snapshot.as_ref();
+                    let (name, subtitle) = match target {
+                        LogTarget::Tunnel(id) => {
+                            let name = snapshot
+                                .and_then(|s| s.config.tunnels.iter().find(|t| &t.id == id))
+                                .map_or("туннель", |t| t.name.as_str());
+                            (name, "Последние 300 записей · новые снизу")
+                        }
+                        LogTarget::App(id) => {
+                            let name = snapshot
+                                .and_then(|s| s.apps.iter().find(|rule| &rule.id == id))
+                                .map_or("правило приложения", |rule| {
+                                    rule.name.as_str()
+                                });
+                            (name, "Последние записи · новые снизу")
+                        }
+                    };
                     ui.horizontal_wrapped(|ui| {
-                        ui.heading(format!(
-                            "Журнал · {}",
-                            tunnel.map(|t| t.name.as_str()).unwrap_or("туннель")
-                        ));
-                        ui.label(
-                            RichText::new("Последние 300 записей · новые снизу")
-                                .size(13.0)
-                                .color(pal.dim),
-                        );
+                        ui.heading(format!("Журнал · {name}"));
+                        ui.label(RichText::new(subtitle).size(13.0).color(pal.dim));
                     });
                     ui.add_space(6.0);
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
@@ -2421,24 +2433,23 @@ impl Desktop {
                                     egui::ScrollArea::vertical()
                                         .stick_to_bottom(true)
                                         .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            match self
-                                                .snapshot
-                                                .as_ref()
-                                                .and_then(|snapshot| snapshot.runtimes.get(id))
-                                            {
-                                                Some(runtime) if !runtime.logs.is_empty() => {
-                                                    for line in &runtime.logs {
-                                                        log_line(ui, line, &pal);
-                                                    }
-                                                }
-                                                _ => {
-                                                    ui.label(
-                                                        RichText::new("Журнал пока пуст.")
-                                                            .color(pal.dim),
-                                                    );
-                                                }
-                                            }
+                                        .show(ui, |ui| match target {
+                                            LogTarget::Tunnel(id) => log_rows(
+                                                ui,
+                                                snapshot
+                                                    .and_then(|s| s.runtimes.get(id))
+                                                    .into_iter()
+                                                    .flat_map(|runtime| &runtime.logs),
+                                                &pal,
+                                            ),
+                                            LogTarget::App(id) => log_rows(
+                                                ui,
+                                                snapshot
+                                                    .and_then(|s| s.app_runtimes.get(id))
+                                                    .into_iter()
+                                                    .flat_map(|runtime| &runtime.logs),
+                                                &pal,
+                                            ),
                                         });
                                 });
                         });
@@ -3674,6 +3685,16 @@ fn log_tone(line: &str) -> Option<Tone> {
     }
 }
 
+fn log_rows<'a>(ui: &mut egui::Ui, lines: impl Iterator<Item = &'a String>, pal: &Pal) {
+    let mut lines = lines.peekable();
+    if lines.peek().is_none() {
+        ui.label(RichText::new("Журнал пока пуст.").color(pal.dim));
+    }
+    for line in lines {
+        log_line(ui, line, pal);
+    }
+}
+
 /// A journal line: monospace, with a coloured mark on success and warning lines.
 fn log_line(ui: &mut egui::Ui, line: &str, pal: &Pal) {
     let mark = match log_tone(line) {
@@ -3932,7 +3953,7 @@ const HELP_KEYS: [(&str, &str); 10] = [
     ("Space", "Запуск / остановка / отмена подключения"),
     ("Enter", "Открыть запрос ожидающего туннеля"),
     ("N / E", "Создать / изменить"),
-    ("L", "Журнал"),
+    ("L", "Журнал выбранного туннеля или правила"),
     ("Delete", "Удалить"),
     ("S", "Настройки"),
     ("? / F1", "Справка"),
@@ -6094,7 +6115,10 @@ mod tests {
         app.selected = Some("native-tunnel".into());
         app.initialized = true;
         key_frame(&mut app, &ctx, Key::L);
-        assert!(matches!(app.dialog, Some(Dialog::Logs(_))));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Logs(LogTarget::Tunnel(ref id))) if id == "native-tunnel"
+        ));
 
         for size in [
             [700.0, 500.0],
@@ -6160,7 +6184,7 @@ mod tests {
                     "request",
                     "hostchanged",
                 ))))),
-                Some(Dialog::Logs("native-tunnel".into())),
+                Some(Dialog::Logs(LogTarget::Tunnel("native-tunnel".into()))),
                 Some(Dialog::Help),
                 Some(Dialog::About),
                 Some(Dialog::Splash),
@@ -6666,6 +6690,42 @@ mod tests {
         )]);
         snapshot
     }
+
+    #[test]
+    fn app_rule_journal_opens_from_l_and_the_card_button() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.snapshot = Some(app_snapshot("running"));
+        app.selected = Some("native-tunnel".into());
+        app.initialized = true;
+        app.view = View::Apps;
+
+        key_frame(&mut app, &ctx, Key::L);
+        assert!(app.dialog.is_none());
+        app.selected_app = Some("rule".into());
+
+        let card = render(&mut app, &ctx, [1000.0, 900.0]);
+        assert!(text_rect(&card, "10:02:11 Правило включено").is_none());
+        render(&mut app, &ctx, [700.0, 500.0]);
+        click_label(&mut app, &ctx, "L Журнал");
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Logs(LogTarget::App(ref id))) if id == "rule"
+        ));
+        let journal = render(&mut app, &ctx, [700.0, 500.0]);
+        assert!(text_rect(&journal, "Журнал · браузер").is_some());
+        assert!(text_rect(&journal, "10:02:11 Правило включено").is_some());
+
+        key_frame(&mut app, &ctx, Key::Escape);
+        assert!(app.dialog.is_none());
+        key_frame(&mut app, &ctx, Key::L);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Logs(LogTarget::App(ref id))) if id == "rule"
+        ));
+    }
+
     #[test]
     fn apps_tab_renders_every_state_and_its_form_at_minimum_window_size() {
         let ctx = egui::Context::default();
