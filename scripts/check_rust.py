@@ -981,6 +981,50 @@ class RustIntegration(unittest.IsolatedAsyncioTestCase):
                 writer.close()
                 await writer.wait_closed()
 
+    async def test_remote_rotation_keeps_candidate_when_old_session_closes_after_cancel(self):
+        server = await self.server()
+        self.remote_forwarded = []
+        requested = asyncio.Event()
+        register = asyncio.Event()
+        original = Server.server_requested
+
+        async def hold_candidate_registration(owner, host, port):
+            accepted = original(owner, host, port)
+            if len(self.remote_forwarded) == 2:
+                requested.set()
+                await register.wait()
+            return accepted
+
+        async with FaultProxy(server.get_port()) as proxy:
+            tunnel = self.tunnel(proxy, kind='R')
+            self.assertFalse(tunnel.reconnect)
+            with patch.object(Server, 'server_requested', hold_candidate_registration):
+                await self.start(Config(tunnels=[tunnel]),
+                                 env={**os.environ, 'KROT_TEST_ROTATION_DEGRADATION_MS': '1500'})
+                await self.request('start', tunnel.id)
+                first = await self.wait(tunnel)
+                async with asyncio.timeout(5):
+                    while not (await self.request('snapshot'))['links'][tunnel.id]['rtt']['count']:
+                        await asyncio.sleep(.05)
+                proxy.connections[0].delay(.08)
+                await asyncio.wait_for(requested.wait(), 18)
+                old = self.remote_forwarded[0][0]
+                try:
+                    # Reaching the candidate's registration proves the old session already
+                    # acknowledged cancel. Keep the candidate pending across old-link checks.
+                    old.abort()
+                    await old.wait_closed()
+                    await asyncio.sleep(.5)
+                    status = (await self.request('snapshot'))['runtimes'][tunnel.id]
+                    self.assertEqual(status['state'], 'reconnecting')
+                    self.assertNotIn('port', status)
+                finally:
+                    register.set()
+                status = await self.wait_for_replacement(tunnel, timeout=5)
+            self.assertEqual(status['port'], first['port'])
+            self.assertEqual(len(self.remote_forwarded), 2)
+            await self.exchange(first['port'])
+
     async def test_remote_rotation_recovers_after_candidate_and_rollback_refuse_port(self):
         server = await self.server()
         self.remote_forwarded = []

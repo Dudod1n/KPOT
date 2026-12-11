@@ -84,7 +84,7 @@ impl<'a> Forwarding<'a> {
         check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut backoff = AcceptBackoff::default();
         let mut candidates = JoinSet::new();
-        let mut moving_remote_port = false;
+        let remote_cancel_requested = Arc::new(AtomicBool::new(false));
         let mut retiring = JoinSet::new();
 
         loop {
@@ -92,6 +92,11 @@ impl<'a> Forwarding<'a> {
                 _ = self.cancel.cancelled() => return Err(CANCELLED),
                 _ = check.tick() => {
                     if attempt.sessions.iter().any(|session| session.is_closed()) {
+                        // The candidate may already be binding the port after our cancel.
+                        // Let the handoff finish before applying the ordinary reconnect policy.
+                        if remote_cancel_requested.load(Ordering::Acquire) {
+                            continue;
+                        }
                         return Err(attempt.failure.lock().unwrap().take().unwrap_or(NETWORK));
                     }
                     let now = Instant::now();
@@ -135,8 +140,9 @@ impl<'a> Forwarding<'a> {
                     }
                 }
                 Some(joined) = candidates.join_next() => {
+                    let cancel_requested = remote_cancel_requested.swap(false, Ordering::AcqRel);
                     let Ok(progress) = joined else {
-                        if moving_remote_port && !connection.is_closed() {
+                        if cancel_requested {
                             self.manager.remote_handoff(&tunnel.id, None).await;
                             self.restore_remote_port = Some(port);
                             return Err(REMOTE_PORT_UNCONFIRMED);
@@ -167,14 +173,14 @@ impl<'a> Forwarding<'a> {
                                 }
                             }
                             if tunnel.kind == "R" {
-                                moving_remote_port = true;
+                                let cancel_requested = remote_cancel_requested.clone();
                                 let manager = self.manager.clone();
                                 let tunnel = tunnel.clone();
                                 let expected = remote.expected.clone();
                                 let old = connection.clone();
                                 candidates.spawn(async move {
                                     let outcome = RemoteForward::transfer(
-                                        &expected, &manager, &tunnel, &old, &candidate, port
+                                        &expected, &manager, &tunnel, &old, &candidate, port, &cancel_requested
                                     ).await;
                                     CandidateProgress::Transferred(reason, candidate, outcome)
                                 });
@@ -183,19 +189,21 @@ impl<'a> Forwarding<'a> {
                             (reason, candidate)
                         }
                         CandidateProgress::Transferred(reason, candidate, outcome) => {
-                            moving_remote_port = false;
                             match outcome {
-                                RemoteTransfer::Moved => self.manager.remote_handoff(&tunnel.id, Some(port)).await,
+                                RemoteTransfer::Moved if !candidate.attempt.sessions.iter().any(|session| session.is_closed()) => {
+                                    self.manager.remote_handoff(&tunnel.id, Some(port)).await;
+                                }
+                                RemoteTransfer::Disconnected => return Err(NETWORK),
                                 RemoteTransfer::Retained => {
+                                    if attempt.sessions.iter().any(|session| session.is_closed()) {
+                                        return Err(attempt.failure.lock().unwrap().take().unwrap_or(NETWORK));
+                                    }
                                     self.manager.remote_handoff(&tunnel.id, Some(port)).await;
                                     self.manager.log(&tunnel.id, Level::Warn,
                                         "Не удалось перенести удалённый порт. Текущая SSH-сессия продолжает работу.").await;
                                     continue;
                                 }
-                                RemoteTransfer::Unconfirmed => {
-                                    if connection.is_closed() {
-                                        return Err(NETWORK);
-                                    }
+                                RemoteTransfer::Moved | RemoteTransfer::Unconfirmed => {
                                     // A rotation may have removed the remote listener itself. Roll
                                     // forward with the same port once even when external reconnects
                                     // are disabled. The attempt consumes the port below.
@@ -388,6 +396,7 @@ enum CandidateProgress {
 enum RemoteTransfer {
     Moved,
     Retained,
+    Disconnected,
     Unconfirmed,
 }
 
@@ -500,6 +509,7 @@ impl RemoteForward {
         old: &client::Handle<Handler>,
         next: &Candidate,
         port: u16,
+        cancel_requested: &AtomicBool,
     ) -> RemoteTransfer {
         let address = unbracket(&tunnel.bind);
         // A silent old peer cannot acknowledge the exclusive listener handoff. Do not send a
@@ -509,12 +519,18 @@ impl RemoteForward {
             return RemoteTransfer::Retained;
         }
         manager.remote_handoff(&tunnel.id, None).await;
+        if old.is_closed() {
+            return RemoteTransfer::Disconnected;
+        }
+        cancel_requested.store(true, Ordering::Release);
         // Global SSH replies are ordered within a connection. Keep waiting for this specific
         // request up to the normal network deadline. A denial leaves the old registration;
         // after an ACK only an affirmative reply to a new registration proves it exists.
         match timed(old.cancel_tcpip_forward(address, u32::from(port))).await {
             Ok(Ok(())) => *expected.lock().unwrap() = None,
             Ok(Err(russh::Error::RequestDenied)) => return RemoteTransfer::Retained,
+            // russh never enqueued this request when sending it returned an error.
+            Ok(Err(russh::Error::SendError)) => return RemoteTransfer::Disconnected,
             _ => return RemoteTransfer::Unconfirmed,
         }
         if Self::listen(&next.remote.expected, tunnel, &next.connection, port)
