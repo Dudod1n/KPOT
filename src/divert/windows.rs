@@ -914,13 +914,17 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
         logs: Mutex::new(Vec::new()),
         ipv6: Mutex::new(super::Ipv6Health::default()),
     });
+    let mut events = Vec::new();
     let mut start = || -> Result<()> {
         let api = load()?;
         let relay = listener("0.0.0.0:0")
             .context("Не удалось открыть порт для перехваченных соединений.")?;
         let port = relay.local_addr()?.port();
         let device = Arc::new(open(&api)?);
-        firewall.open(port)?;
+        if let Err(error) = firewall.open(port) {
+            // A relay permission failure must not stop packet capture and blocking.
+            events.push(error.to_string());
+        }
         let (inbound_send, inbound) = tokio::sync::mpsc::channel(INBOUND_QUEUE);
         let attach = client.clone();
         tokio::spawn(shared.link.clone().run(
@@ -954,11 +958,14 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
     }
     let mut failures = 0;
     let mut pending: Vec<(String, String)> = Vec::new();
-    let mut events: Vec<String> = Vec::new();
     // A stopped КРОТ is noticed within seconds, so an update never waits long for the helper.
     while failures < 3 {
         pending.append(&mut shared.logs.lock().unwrap());
-        events.append(&mut crate::journal::take_panics());
+        events.extend(
+            crate::journal::take_panics()
+                .into_iter()
+                .take(crate::journal::MAX_PANICS - events.len()),
+        );
         let stats = shared
             .counters
             .lock()
