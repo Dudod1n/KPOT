@@ -84,9 +84,13 @@ def print_msi_log(log):
         print(tail, flush=True)
 
 
-def msiexec(log, *arguments):
+def msiexec(log, *arguments, install_folder=None):
     step(f'msiexec {arguments[0]} ({log.name})')
     command = ['msiexec', *arguments, '/qn', '/norestart', '/l*v!', str(log)]
+    if install_folder is not None:
+        # MSI expects INSTALLFOLDER="path with spaces", with the quotes around the value.
+        value = subprocess.list2cmdline([str(install_folder)])
+        command = f'{subprocess.list2cmdline(command)} INSTALLFOLDER={value}'
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, timeout=MSI_TIMEOUT)
     except subprocess.TimeoutExpired as error:
@@ -361,7 +365,7 @@ def main():
 
     step('upgrade from a custom installation folder to the default folder')
     previous = PROGRAM_FILES / 'KROT installer test'
-    msiexec(work / 'install-custom.log', '/i', str(args.package.resolve()), f'INSTALLFOLDER={previous}')
+    msiexec(work / 'install-custom.log', '/i', str(args.package.resolve()), install_folder=previous)
     assert (previous / 'krot.exe').is_file(), previous
     upgrade_running(work / 'upgrade-custom.log', args.upgrade.resolve(), config, previous)
     assert not (previous / 'krot.exe').exists(), previous
