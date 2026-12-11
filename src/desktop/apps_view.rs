@@ -358,7 +358,7 @@ impl Desktop {
                         }
                         if self.fetching_components {
                             ui.horizontal_wrapped(|ui| {
-                                ui.spinner();
+                                style::spinner(ui, self.anim_ms().is_some());
                                 ui.label("Скачиваем файлы WinDivert…");
                             });
                         } else if ui
