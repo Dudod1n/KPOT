@@ -104,6 +104,7 @@ impl Tunnel {
 pub struct Settings {
     #[serde(deserialize_with = "known_theme")]
     pub theme: String,
+    /// Enables interface motion, including status pulses and the tunnel route animation.
     pub motion: bool,
     pub splash: bool,
 }
@@ -740,6 +741,21 @@ mod tests {
         let loaded: Tunnel = serde_json::from_value(saved).unwrap();
         assert!(!loaded.rotate_session);
         assert!(loaded.reconnect);
+    }
+
+    #[test]
+    fn interface_animation_keeps_the_legacy_motion_setting() {
+        let config: Config = serde_json::from_value(json!({
+            "version": 1,
+            "tunnels": [],
+            "settings": {"motion": false}
+        }))
+        .unwrap();
+        assert!(!config.settings.motion);
+        assert_eq!(
+            serde_json::to_value(config).unwrap()["settings"]["motion"],
+            false
+        );
     }
 
     #[test]
