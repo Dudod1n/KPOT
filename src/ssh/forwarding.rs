@@ -8,6 +8,10 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 const CORRELATION_DELAY: Duration = Duration::from_millis(400);
 const REMOTE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
+const REMOTE_PORT_UNCONFIRMED: Problem = Problem {
+    message: "После смены SSH-сессии не удалось подтвердить удалённый порт.",
+    retryable: true,
+};
 
 /// The listener belongs to the tunnel. A session owns only its SSH connection and streams.
 pub(super) struct Forwarding<'a> {
@@ -17,6 +21,7 @@ pub(super) struct Forwarding<'a> {
     link: &'a Arc<Link>,
     cancel: &'a CancellationToken,
     listener: Option<TcpListener>,
+    restore_remote_port: Option<u16>,
     rotation: Rotation,
 }
 
@@ -35,17 +40,26 @@ impl<'a> Forwarding<'a> {
             link,
             cancel,
             listener: None,
+            restore_remote_port: None,
             rotation: Rotation::new(PLANNED_ROTATION),
         }
     }
 
     pub(super) async fn run(&mut self, attempt: &mut Attempt) -> Result<(), Problem> {
         let tunnel = self.tunnel;
-        let mut remote =
-            RemoteForward::connect(self.manager, tunnel, attempt, self.credentials, true).await?;
+        let requested_port = self.restore_remote_port.take().unwrap_or(tunnel.port);
+        let mut remote = self
+            .reject_while(RemoteForward::connect(
+                self.manager,
+                tunnel,
+                attempt,
+                self.credentials,
+                true,
+            ))
+            .await?;
         let mut connection = session(attempt)?;
         let port = if tunnel.kind == "R" {
-            remote.listen(tunnel, &connection, tunnel.port).await?
+            RemoteForward::listen(&remote.expected, tunnel, &connection, requested_port).await?
         } else {
             if self.listener.is_none() {
                 let listener = timed(TcpListener::bind((unbracket(&tunnel.bind), tunnel.port)))
@@ -70,6 +84,7 @@ impl<'a> Forwarding<'a> {
         check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut backoff = AcceptBackoff::default();
         let mut candidates = JoinSet::new();
+        let remote_cancel_requested = Arc::new(AtomicBool::new(false));
         let mut retiring = JoinSet::new();
 
         loop {
@@ -77,6 +92,11 @@ impl<'a> Forwarding<'a> {
                 _ = self.cancel.cancelled() => return Err(CANCELLED),
                 _ = check.tick() => {
                     if attempt.sessions.iter().any(|session| session.is_closed()) {
+                        // The candidate may already be binding the port after our cancel.
+                        // Let the handoff finish before applying the ordinary reconnect policy.
+                        if remote_cancel_requested.load(Ordering::Acquire) {
+                            continue;
+                        }
                         return Err(attempt.failure.lock().unwrap().take().unwrap_or(NETWORK));
                     }
                     let now = Instant::now();
@@ -110,7 +130,7 @@ impl<'a> Forwarding<'a> {
                             let credentials = self.credentials.clone();
                             let cancel = self.cancel.child_token();
                             candidates.spawn(async move {
-                                (reason, Candidate::connect(&manager, &tunnel, &credentials, cancel).await)
+                                CandidateProgress::Connected(reason, Candidate::connect(&manager, &tunnel, &credentials, cancel).await)
                             });
                         }
                         Some(Action::AskToReconnect(reason)) => {
@@ -120,35 +140,80 @@ impl<'a> Forwarding<'a> {
                     }
                 }
                 Some(joined) = candidates.join_next() => {
-                    let Ok((reason, result)) = joined else { continue };
-                    let candidate = match result {
-                        Ok(candidate) => candidate,
-                        Err(problem) => {
-                            if problem.message == NEEDS_USER.message {
-                                self.needs_reconnect(reason).await;
-                            } else {
-                                self.manager.log(&tunnel.id, Level::Warn, &format!(
-                                    "Не удалось заменить SSH-сессию ({}). Текущая сессия продолжает работу. {}",
-                                    reason.detail(), problem.message
-                                )).await;
+                    let cancel_requested = remote_cancel_requested.swap(false, Ordering::AcqRel);
+                    let Ok(progress) = joined else {
+                        if cancel_requested {
+                            self.manager.remote_handoff(&tunnel.id, None).await;
+                            self.restore_remote_port = Some(port);
+                            return Err(REMOTE_PORT_UNCONFIRMED);
+                        }
+                        continue;
+                    };
+                    let (reason, candidate) = match progress {
+                        CandidateProgress::Connected(reason, result) => {
+                            let candidate = match result {
+                                Ok(candidate) => candidate,
+                                Err(problem) => {
+                                    if problem.message == NEEDS_USER.message {
+                                        self.needs_reconnect(reason).await;
+                                    } else {
+                                        self.manager.log(&tunnel.id, Level::Warn, &format!(
+                                            "Не удалось заменить SSH-сессию ({}). Текущая сессия продолжает работу. {}",
+                                            reason.detail(), problem.message
+                                        )).await;
+                                    }
+                                    continue;
+                                }
+                            };
+                            if reason != Reason::Scheduled {
+                                monitor.observe(Instant::now().into_std(), self.observation());
+                                if monitor.replacement_reason().is_none() {
+                                    // The old connection recovered before the candidate was ready.
+                                    continue;
+                                }
                             }
-                            continue;
+                            if tunnel.kind == "R" {
+                                let cancel_requested = remote_cancel_requested.clone();
+                                let manager = self.manager.clone();
+                                let tunnel = tunnel.clone();
+                                let expected = remote.expected.clone();
+                                let old = connection.clone();
+                                candidates.spawn(async move {
+                                    let outcome = RemoteForward::transfer(
+                                        &expected, &manager, &tunnel, &old, &candidate, port, &cancel_requested
+                                    ).await;
+                                    CandidateProgress::Transferred(reason, candidate, outcome)
+                                });
+                                continue;
+                            }
+                            (reason, candidate)
+                        }
+                        CandidateProgress::Transferred(reason, candidate, outcome) => {
+                            match outcome {
+                                RemoteTransfer::Moved if !candidate.attempt.sessions.iter().any(|session| session.is_closed()) => {
+                                    self.manager.remote_handoff(&tunnel.id, Some(port)).await;
+                                }
+                                RemoteTransfer::Disconnected => return Err(NETWORK),
+                                RemoteTransfer::Retained => {
+                                    if attempt.sessions.iter().any(|session| session.is_closed()) {
+                                        return Err(attempt.failure.lock().unwrap().take().unwrap_or(NETWORK));
+                                    }
+                                    self.manager.remote_handoff(&tunnel.id, Some(port)).await;
+                                    self.manager.log(&tunnel.id, Level::Warn,
+                                        "Не удалось перенести удалённый порт. Текущая SSH-сессия продолжает работу.").await;
+                                    continue;
+                                }
+                                RemoteTransfer::Moved | RemoteTransfer::Unconfirmed => {
+                                    // A rotation may have removed the remote listener itself. Roll
+                                    // forward with the same port once even when external reconnects
+                                    // are disabled. The attempt consumes the port below.
+                                    self.restore_remote_port = Some(port);
+                                    return Err(REMOTE_PORT_UNCONFIRMED);
+                                }
+                            }
+                            (reason, candidate)
                         }
                     };
-                    if reason != Reason::Scheduled {
-                        monitor.observe(Instant::now().into_std(), self.observation());
-                        if monitor.replacement_reason().is_none() {
-                            // The old connection recovered before the candidate was ready.
-                            continue;
-                        }
-                    }
-                    if tunnel.kind == "R"
-                        && !remote.transfer(tunnel, &connection, &candidate, port).await?
-                    {
-                        self.manager.log(&tunnel.id, Level::Warn,
-                            "Не удалось перенести удалённый порт. Текущая SSH-сессия продолжает работу.").await;
-                        continue;
-                    }
                     let before = self.link.signals();
                     let Candidate { attempt: replacement, remote: next_remote, connection: next_connection, rtt } = candidate;
                     let mut old = std::mem::replace(attempt, replacement);
@@ -211,6 +276,48 @@ impl<'a> Forwarding<'a> {
                 }
             }
         }
+    }
+
+    /// Keep ownership of the chosen L/D port across reconnects, but never queue a client
+    /// behind SSH authentication. There is no listener to maintain before a first connection.
+    pub(super) async fn reject_while<T>(&self, operation: impl Future<Output = T>) -> T {
+        let Some(listener) = &self.listener else {
+            return operation.await;
+        };
+        tokio::pin!(operation);
+        let mut backoff = AcceptBackoff::default();
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut operation => break result,
+                accepted = listener.accept(), if backoff.ready() => {
+                    if accepted.is_err() {
+                        backoff.failed();
+                    } else {
+                        backoff.succeeded();
+                    }
+                }
+                _ = tokio::time::sleep_until(backoff.resume_at()), if !backoff.ready() => {
+                    backoff.resume();
+                }
+            }
+        };
+        // Flush clients already queued when the operation finished. Mio's default TCP backlog
+        // is 128 on our platforms. Cap the drain so new arrivals cannot delay readiness or stop.
+        tokio::task::unconstrained(std::future::poll_fn(|cx| {
+            for _ in 0..256 {
+                if !matches!(listener.poll_accept(cx), Poll::Ready(Ok(_))) {
+                    break;
+                }
+            }
+            Poll::Ready(())
+        }))
+        .await;
+        result
+    }
+
+    pub(super) fn restoring_remote(&self) -> bool {
+        self.restore_remote_port.is_some()
     }
 
     fn observation(&self) -> Observation {
@@ -281,6 +388,18 @@ async fn drain(mut old: Attempt) {
     old.cleanup().await;
 }
 
+enum CandidateProgress {
+    Connected(Reason, Result<Candidate, Problem>),
+    Transferred(Reason, Candidate, RemoteTransfer),
+}
+
+enum RemoteTransfer {
+    Moved,
+    Retained,
+    Disconnected,
+    Unconfirmed,
+}
+
 struct Candidate {
     attempt: Attempt,
     remote: RemoteForward,
@@ -348,12 +467,12 @@ impl RemoteForward {
     }
 
     async fn listen(
-        &self,
+        expected: &StdMutex<Option<RemoteRoute>>,
         tunnel: &Tunnel,
         connection: &client::Handle<Handler>,
         port: u16,
     ) -> Result<u16, Problem> {
-        *self.expected.lock().unwrap() = Some(RemoteRoute {
+        *expected.lock().unwrap() = Some(RemoteRoute {
             address: tunnel.bind.clone(),
             port,
         });
@@ -375,7 +494,7 @@ impl RemoteForward {
                 .ok_or(Problem::terminal(
                     "SSH-сервер не сообщил выбранный удалённый порт.",
                 ))?;
-        if let Some(route) = self.expected.lock().unwrap().as_mut() {
+        if let Some(route) = expected.lock().unwrap().as_mut() {
             route.port = assigned;
         }
         Ok(assigned)
@@ -384,41 +503,44 @@ impl RemoteForward {
     /// The server owns the port exclusively. Stop accepting there only after the new
     /// session is authenticated, and restore the old registration if the new one fails.
     async fn transfer(
-        &self,
+        expected: &StdMutex<Option<RemoteRoute>>,
+        manager: &Manager,
         tunnel: &Tunnel,
         old: &client::Handle<Handler>,
         next: &Candidate,
         port: u16,
-    ) -> Result<bool, Problem> {
+        cancel_requested: &AtomicBool,
+    ) -> RemoteTransfer {
         let address = unbracket(&tunnel.bind);
         // A silent old peer cannot acknowledge the exclusive listener handoff. Do not send a
         // late cancellation to it in that case, since it might still be serving old streams.
         let responsive = tokio::time::timeout(REMOTE_TRANSFER_TIMEOUT, old.send_ping()).await;
         if !matches!(responsive, Ok(Ok(()))) || old.is_closed() {
-            return Ok(false);
+            return RemoteTransfer::Retained;
         }
-        match tokio::time::timeout(
-            REMOTE_TRANSFER_TIMEOUT,
-            old.cancel_tcpip_forward(address, u32::from(port)),
-        )
-        .await
+        manager.remote_handoff(&tunnel.id, None).await;
+        if old.is_closed() {
+            return RemoteTransfer::Disconnected;
+        }
+        cancel_requested.store(true, Ordering::Release);
+        // Global SSH replies are ordered within a connection. Keep waiting for this specific
+        // request up to the normal network deadline. A denial leaves the old registration;
+        // after an ACK only an affirmative reply to a new registration proves it exists.
+        match timed(old.cancel_tcpip_forward(address, u32::from(port))).await {
+            Ok(Ok(())) => *expected.lock().unwrap() = None,
+            Ok(Err(russh::Error::RequestDenied)) => return RemoteTransfer::Retained,
+            // russh never enqueued this request when sending it returned an error.
+            Ok(Err(russh::Error::SendError)) => return RemoteTransfer::Disconnected,
+            _ => return RemoteTransfer::Unconfirmed,
+        }
+        if Self::listen(&next.remote.expected, tunnel, &next.connection, port)
+            .await
+            .is_ok()
         {
-            Ok(Ok(())) => *self.expected.lock().unwrap() = None,
-            Ok(Err(russh::Error::RequestDenied)) => return Ok(false),
-            // After a timeout, the old registration may already have been canceled. The
-            // usual reconnect restores a known registration instead of showing stale state.
-            _ => return Err(NETWORK),
+            return RemoteTransfer::Moved;
         }
-        let registered = tokio::time::timeout(
-            REMOTE_TRANSFER_TIMEOUT,
-            next.remote.listen(tunnel, &next.connection, port),
-        )
-        .await;
-        if matches!(registered, Ok(Ok(_))) {
-            return Ok(true);
-        }
-        // Timeout leaves the candidate's server-side state unknown. Stop it before trying
-        // to reclaim the port, even if the request eventually reaches the server.
+        // A timed-out candidate may still have installed the listener. Close its session
+        // before restoring the old registration. A failed restore does not prove ownership.
         next.attempt.cancel.cancel();
         let _ = tokio::time::timeout(REMOTE_TRANSFER_TIMEOUT, async {
             while !next.connection.is_closed() {
@@ -426,11 +548,11 @@ impl RemoteForward {
             }
         })
         .await;
-        tokio::time::timeout(REMOTE_TRANSFER_TIMEOUT, self.listen(tunnel, old, port))
-            .await
-            .map_err(|_| NETWORK)?
-            .map_err(|_| NETWORK)?;
-        Ok(false)
+        if Self::listen(expected, tunnel, old, port).await.is_ok() {
+            RemoteTransfer::Retained
+        } else {
+            RemoteTransfer::Unconfirmed
+        }
     }
 }
 
