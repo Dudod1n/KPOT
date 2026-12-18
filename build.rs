@@ -107,6 +107,10 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            // LOAD_LIBRARY_SEARCH_SYSTEM32 applies to static imports before main.
+            println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        }
         winresource::WindowsResource::new()
             .set_icon("assets/krot.ico")
             .set("ProductName", "КРОТ")

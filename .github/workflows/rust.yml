@@ -124,6 +124,14 @@ jobs:
       - if: runner.os == 'Linux'
         run: dbus-run-session -- cargo test --locked --lib key_portal -- --ignored
       - run: cargo build --release --bins --locked
+      - if: runner.os == 'Windows'
+        name: Check both executables restrict static DLL loading to System32
+        shell: bash
+        run: |
+          for executable in target/release/krot.exe target/release/krot-cli.exe; do
+            echo "$executable"
+            llvm-readobj --coff-load-config "$executable" | grep -Ex '[[:space:]]*DependentLoadFlags: 0x800[[:space:]]*'
+          done
       - name: Collect third-party notices
         shell: bash
         run: |

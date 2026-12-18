@@ -1,4 +1,5 @@
 //! The «Приложения» tab: rules that send one executable through a SOCKS5 tunnel.
+use super::card_metrics::{AppTraffic, Loss, compact_count, latency};
 use super::*;
 use crate::apps::{AppRule, Process};
 
@@ -66,31 +67,16 @@ impl AppForm {
 
 pub(super) fn app_state_label(state: &str) -> (&'static str, Tone) {
     match state {
-        "running" => ("↟ Работает", Tone::Ok),
-        "blocked" => ("! Туннель не работает, сеть приложения закрыта", Tone::Warn),
-        "direct" => ("! Туннель не работает, трафик идёт напрямую", Tone::Warn),
-        "orphan" => ("! Туннель удалён", Tone::Error),
+        "running" => ("Работает", Tone::Ok),
+        "blocked" => ("Туннель не работает, сеть приложения закрыта", Tone::Warn),
+        "direct" => ("Туннель не работает, трафик идёт напрямую", Tone::Warn),
+        "orphan" => ("Туннель удалён", Tone::Error),
         "elevation" => (
-            "! Нужны права администратора, трафик идёт напрямую",
+            "Нужны права администратора, трафик идёт напрямую",
             Tone::Warn,
         ),
-        "unavailable" => ("◌ Перехват недоступен", Tone::Dim),
-        _ => ("○ Остановлено", Tone::Dim),
-    }
-}
-
-fn bytes(value: u64) -> String {
-    const UNITS: [&str; 4] = ["Б", "КБ", "МБ", "ГБ"];
-    let mut amount = value as f64;
-    let mut unit = 0;
-    while amount >= 1024.0 && unit < UNITS.len() - 1 {
-        amount /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{value} Б")
-    } else {
-        format!("{amount:.1} {}", UNITS[unit])
+        "unavailable" => ("Перехват недоступен", Tone::Dim),
+        _ => ("Остановлено", Tone::Dim),
     }
 }
 
@@ -102,41 +88,35 @@ impl Desktop {
             .map(|runtime| runtime.state.as_str())
             .unwrap_or("stopped")
     }
+    fn app_in_filter(&self, rule: &AppRule) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            in_filter(
+                snapshot.apps.len(),
+                self.app_filter,
+                Self::app_group(rule, self.app_state(rule)),
+            )
+        })
+    }
     pub(super) fn selected_app(&self) -> Option<AppRule> {
         self.snapshot
             .as_ref()?
             .apps
             .iter()
             .find(|rule| Some(&rule.id) == self.selected_app.as_ref())
+            .filter(|rule| self.app_in_filter(rule))
             .cloned()
     }
     pub(super) fn move_app_selection(&mut self, delta: isize) {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let rules = &snapshot.apps;
-        // Only the rows the list shows: a hidden rule must not be selected or toggled.
-        let shown: Vec<&str> = rules
+        let rows = snapshot
+            .apps
             .iter()
-            .filter(|rule| {
-                self.selected_app.as_ref() == Some(&rule.id)
-                    || in_filter(
-                        rules.len(),
-                        self.app_filter,
-                        Self::app_group(rule, self.app_state(rule)),
-                    )
-            })
-            .map(|rule| rule.id.as_str())
-            .collect();
-        if shown.is_empty() {
-            return;
-        }
-        let index = shown
-            .iter()
-            .position(|id| Some(*id) == self.selected_app.as_deref())
-            .unwrap_or(0);
-        let next = index.saturating_add_signed(delta).min(shown.len() - 1);
-        self.selected_app = Some(shown[next].to_owned());
+            .map(|rule| (rule.id.as_str(), self.app_in_filter(rule)));
+        let selected = move_in_filtered_list(rows, self.selected_app.as_deref(), delta);
+        self.reveal_app_selection |= self.selected_app != selected;
+        self.selected_app = selected;
     }
     pub(super) fn toggle_app(&mut self, ctx: &egui::Context, rule: &AppRule) {
         if !self.busy_apps.insert(rule.id.clone()) {
@@ -221,7 +201,7 @@ impl Desktop {
         }
     }
     /// State lights of the rules and the number going through a tunnel.
-    pub(super) fn app_lamps(&self, pal: &Pal) -> (Vec<style::Lamp>, usize) {
+    pub(super) fn app_lamps(&self) -> (Vec<style::Lamp>, usize) {
         let Some(snapshot) = &self.snapshot else {
             return (Vec::new(), 0);
         };
@@ -231,13 +211,12 @@ impl Desktop {
             .iter()
             .map(|rule| {
                 let state = self.app_state(rule);
-                let (label, color) = app_state_label(state);
+                let (label, tone) = app_state_label(state);
                 running += usize::from(state == "running");
                 style::Lamp {
-                    color: tone_of(pal, color),
-                    filled: !matches!(state, "stopped" | "unavailable"),
-                    blink: matches!(state, "blocked" | "direct" | "elevation"),
-                    selected: self.selected_app.as_ref() == Some(&rule.id),
+                    tone,
+                    selected: self.selected_app.as_ref() == Some(&rule.id)
+                        && self.app_in_filter(rule),
                     name: format!("{}: {label}", rule.name),
                     group: Self::app_group(rule, state),
                 }
@@ -246,11 +225,13 @@ impl Desktop {
         (lamps, running)
     }
     pub(super) fn apps_side(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Pal) {
-        let rules = self
+        let mut rules = self
             .snapshot
             .as_ref()
             .map(|snapshot| snapshot.apps.clone())
             .unwrap_or_default();
+        let has_rules = !rules.is_empty();
+        rules.retain(|rule| self.app_in_filter(rule));
         style::caps(ui, "Мои приложения", pal.dim);
         ui.add_space(6.0);
         egui::ScrollArea::vertical()
@@ -258,6 +239,10 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 if rules.is_empty() {
+                    if has_rules {
+                        ui.label(RichText::new("Нет правил в этой группе.").color(pal.dim));
+                        return;
+                    }
                     ui.add_space(16.0);
                     style::mole(ui, 3.0, style::Pose::default(), pal);
                     ui.add_space(8.0);
@@ -272,14 +257,9 @@ impl Desktop {
                 }
                 for rule in &rules {
                     let state = self.app_state(rule).to_owned();
-                    // The selected row stays while its new state is outside the filter.
-                    if self.selected_app.as_ref() != Some(&rule.id)
-                        && !in_filter(rules.len(), self.app_filter, Self::app_group(rule, &state))
-                    {
-                        continue;
-                    }
-                    let (label, color) = app_state_label(&state);
-                    let color = tone_of(pal, color);
+                    let selected = self.selected_app.as_ref() == Some(&rule.id);
+                    let (label, tone) = app_state_label(&state);
+                    let color = tone_of(pal, tone);
                     let tunnel = self
                         .snapshot
                         .as_ref()
@@ -304,12 +284,13 @@ impl Desktop {
                         ui,
                         pal,
                         &rule.id,
-                        self.selected_app.as_ref() == Some(&rule.id),
+                        selected,
                         &initial,
                         &rule.name,
                         &format!("→ {tunnel}"),
                         label,
-                        color,
+                        tone,
+                        self.anim_ms(),
                         |ui| {
                             ui.add_enabled_ui(!busy, |ui| {
                                 style::lever(
@@ -330,6 +311,9 @@ impl Desktop {
                             .inner
                         },
                     );
+                    if selected && std::mem::take(&mut self.reveal_app_selection) {
+                        row.response.scroll_to_me(None);
+                    }
                     if row.lever {
                         self.selected_app = Some(rule.id.clone());
                         self.toggle_app(ctx, rule);
@@ -346,6 +330,7 @@ impl Desktop {
         };
         let unavailable = snapshot.apps_unavailable.clone();
         let has_socks = snapshot.config.tunnels.iter().any(|t| t.kind == "D");
+        let has_rules = !snapshot.apps.is_empty();
         let detached = unavailable.is_empty() && !snapshot.divert_attached;
         let failure = snapshot.divert_error.clone();
         if !unavailable.is_empty() || detached {
@@ -373,7 +358,7 @@ impl Desktop {
                         }
                         if self.fetching_components {
                             ui.horizontal_wrapped(|ui| {
-                                ui.spinner();
+                                style::spinner(ui, self.anim_ms().is_some());
                                 ui.label("Скачиваем файлы WinDivert…");
                             });
                         } else if ui
@@ -395,9 +380,13 @@ impl Desktop {
                 });
             ui.add_space(12.0);
         }
+        let selected = self.selected_app();
+        if selected.is_none() && has_rules {
+            return;
+        }
         style::card(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if let Some(rule) = self.selected_app() {
+            if let Some(rule) = selected {
                 self.app_detail(ui, ctx, &rule, pal);
                 return;
             }
@@ -422,9 +411,8 @@ impl Desktop {
     }
     fn app_detail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rule: &AppRule, pal: &Pal) {
         let state = self.app_state(rule).to_owned();
-        let (label, color) = app_state_label(&state);
-        let color = tone_of(pal, color);
-        let (tunnel, runtime) = self
+        let (label, tone) = app_state_label(&state);
+        let (tunnel, (connections, total)) = self
             .snapshot
             .as_ref()
             .map(|snapshot| {
@@ -435,12 +423,31 @@ impl Desktop {
                         .iter()
                         .find(|tunnel| tunnel.id == rule.tunnel_id)
                         .cloned(),
-                    snapshot.app_runtimes.get(&rule.id).cloned(),
+                    snapshot
+                        .app_runtimes
+                        .get(&rule.id)
+                        .map(|runtime| (runtime.connections, runtime.total))
+                        .unwrap_or_default(),
                 )
             })
             .unwrap_or_default();
-        let runtime = runtime.unwrap_or_default();
-        style::caps(ui, "На участке · правило", pal.dim);
+        let totals = self
+            .snapshot
+            .as_ref()
+            .map_or_else(AppTraffic::default, |snapshot| {
+                AppTraffic::from_snapshot(snapshot, &rule.id)
+            });
+        let speed = if matches!(state.as_str(), "running" | "direct") {
+            self.card_rates.app(&rule.id)
+        } else {
+            AppTraffic::default()
+        };
+        ui.horizontal_wrapped(|ui| {
+            style::caps(ui, "На участке · правило", pal.dim);
+            if ui.add(style::secondary("L Журнал", pal)).clicked() {
+                self.dialog = Some(Dialog::Logs(LogTarget::App(rule.id.clone())));
+            }
+        });
         ui.label(
             RichText::new(&rule.name)
                 .family(style::bold())
@@ -457,7 +464,15 @@ impl Desktop {
             .wrap(),
         );
         ui.add_space(4.0);
-        ui.label(RichText::new(label).family(style::bold()).color(color));
+        ui.horizontal_wrapped(|ui| {
+            style::status_label(ui, RichText::new(label).family(style::bold()), tone, self.anim_ms(), pal);
+            ui.label(RichText::new(speed.combined().rate_text()).family(style::bold()))
+                .on_hover_text(format!(
+                    "Скорость перехваченного трафика. ↑ от приложения, ↓ к приложению.\nTCP {}\nUDP {}",
+                    speed.tcp.rate_text(),
+                    speed.udp.rate_text(),
+                ));
+        });
         ui.add_space(8.0);
         match (state.as_str(), &tunnel) {
             ("orphan", _) => {
@@ -498,31 +513,32 @@ impl Desktop {
             ui.set_width(ui.available_width());
             match &tunnel {
                 Some(tunnel) => {
-                    let (tunnel_label, _) = state_label(self.state(tunnel));
-                    ui.label(
-                        RichText::new(format!(
-                            "Туннель: {} · {} · {}:{} · {}",
-                            tunnel.name, tunnel.kind, tunnel.bind, tunnel.port, tunnel_label
-                        ))
-                        .monospace(),
-                    );
+                    let (tunnel_label, tunnel_tone) = state_label(self.state(tunnel));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Туннель: {} · {} · {}:{}",
+                                tunnel.name, tunnel.kind, tunnel.bind, tunnel.port
+                            ))
+                            .monospace(),
+                        );
+                        style::status_label(ui, RichText::new(tunnel_label).monospace(), tunnel_tone, self.anim_ms(), pal);
+                    });
                 }
                 None => {
-                    ui.colored_label(pal.error, "Туннель: удалён");
+                    style::status_label(ui, RichText::new("Туннель удалён"), Tone::Error, self.anim_ms(), pal);
                 }
             }
-            self.rule_udp(ui, ctx, rule, tunnel.as_ref());
-            ui.label(
-                RichText::new(format!(
-                    "Соединений {} · всего {} · ↑ {} · ↓ {}",
-                    runtime.connections,
-                    runtime.total,
-                    bytes(runtime.sent),
-                    bytes(runtime.received)
-                ))
-                .monospace()
-                .color(pal.dim),
-            );
+            ui.weak(format!("Объём: {}", totals.combined().volume_text()))
+                .on_hover_text(format!(
+                    "↑ от приложения, ↓ к приложению.\nTCP с запуска перехвата: {}\nUDP с запуска фона: {}",
+                    totals.tcp.volume_text(), totals.udp.volume_text(),
+                ));
+            ui.weak(format!(
+                "TCP: {} активных · {} попыток с запуска перехвата",
+                compact_count(connections), compact_count(total),
+            ));
+            self.rule_udp(ui, ctx, rule, tunnel.as_ref(), pal);
         });
         ui.add_space(8.0);
         for text in [
@@ -566,14 +582,6 @@ impl Desktop {
                 });
             }
         });
-        ui.add_space(12.0);
-        style::caps(ui, "Журнал", pal.dim);
-        if runtime.logs.is_empty() {
-            ui.label(RichText::new("Записей пока нет.").color(pal.dim));
-        }
-        for line in &runtime.logs {
-            log_line(ui, line, pal);
-        }
     }
 }
 
@@ -585,6 +593,7 @@ impl Desktop {
         ctx: &egui::Context,
         rule: &AppRule,
         tunnel: Option<&crate::config::Tunnel>,
+        pal: &Pal,
     ) {
         let Some(snapshot) = &self.snapshot else {
             return;
@@ -604,47 +613,43 @@ impl Desktop {
             .map(|runtime| runtime.state.as_str())
             .unwrap_or("stopped");
         let text = match (state, running, consent) {
-            ("direct", ..) => "Трафик: туннель не работает, всё идёт напрямую, включая UDP",
-            ("blocked", ..) => "Трафик: туннель не работает, сеть приложения закрыта",
-            ("running", ..) => match (running, consent) {
-                (true, _) if quic => "Трафик: TCP и UDP через туннель, включая QUIC",
-                (true, _) => {
-                    "Трафик: TCP и UDP через туннель; QUIC (UDP 443) блокируется, браузер переходит на TCP"
-                }
-                (false, true) => {
-                    "Трафик: только TCP; UDP через сервер ещё не работает, поэтому UDP блокируется"
-                }
-                (false, false) => {
-                    "Трафик: только TCP; UDP блокируется — включите «UDP через сервер» в туннеле"
-                }
-            },
-            _ => "Трафик: правило сейчас не перехватывает приложение",
+            ("direct", ..) => "UDP идёт напрямую",
+            ("blocked", ..) => "UDP блокируется",
+            ("running", true, _) if quic => "UDP через туннель, включая QUIC",
+            ("running", true, _) => "UDP через туннель, QUIC блокируется",
+            ("running", false, true) => "UDP блокируется до запуска помощника relay",
+            ("running", false, false) => "UDP блокируется. Включите «UDP через сервер» в туннеле",
+            _ => "Перехват UDP сейчас выключен",
         };
-        ui.weak(text);
-        ui.weak("Имена для приложения разрешает система Windows (служба DNS-клиент) напрямую; через туннель идут только DNS-запросы, которые приложение отправляет само.");
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(text);
+            ui.weak("DNS ?").on_hover_text(
+                "Имена для приложения разрешает служба DNS-клиента Windows напрямую. Через туннель идут DNS-запросы, которые приложение отправляет само.",
+            );
+        });
         let helper = snapshot.udp_helper.get(&rule.id);
         let routed = snapshot.udp_rules.get(&rule.id);
-        if helper.is_some() || routed.is_some() {
-            let captured = helper.map_or(0, |stats| stats.captured.datagrams);
-            let injected = helper.map_or(0, |stats| stats.injected.datagrams);
-            let drops = |map: Option<&std::collections::BTreeMap<String, u64>>, reason: &str| {
-                map.and_then(|map| map.get(reason)).copied().unwrap_or(0)
-            };
-            let helper_drops = helper.map(|stats| &stats.drops);
-            let routed_drops = routed.map(|stats| &stats.drops);
-            let lost = |reason: &str| drops(helper_drops, reason) + drops(routed_drops, reason);
+        if let Some(stats) = routed {
+            let received =
+                helper.map_or(stats.received.datagrams, |helper| helper.injected.datagrams);
             ui.weak(format!(
-                "UDP: ↑ {captured} · ↓ {injected} датаграмм · потоков {}",
-                routed.map_or(0, |stats| stats.flows_active)
-            ));
-            ui.weak(format!(
-                "Потери: срок годности {} · переполнение {} · размер {} · канал {} · QUIC заблокирован {}",
-                lost("expired"),
-                lost("overflow"),
-                lost("size"),
-                lost("channel"),
-                lost("quic")
-            ));
+                "UDP: {} активных потоков · ↑ {} · ↓ {} датаграмм",
+                compact_count(stats.flows_active),
+                compact_count(stats.sent.datagrams),
+                compact_count(received),
+            ))
+            .on_hover_text("↑ от приложения, ↓ к приложению. Датаграммы за время работы фона.");
+        }
+        if let Some(loss) = Loss::rule(helper, routed) {
+            ui.colored_label(if loss.warning() { pal.warn } else { pal.dim }, loss.text())
+                .on_hover_text(loss.details());
+        }
+        if running
+            && let Some((label, detail)) = tunnel
+                .and_then(|tunnel| snapshot.udp_metrics.get(&tunnel.id))
+                .and_then(latency)
+        {
+            ui.weak(label).on_hover_text(detail);
         }
         let mut wanted = quic;
         if ui

@@ -143,8 +143,12 @@
     <InstallExecuteSequence>
       <Custom Action="Cleanup" Before="RemoveRegistryValues"
               Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="StopInstalledFolder" Before="RemoveFiles"
+      <Custom Action="StopInstalledFolder" Before="InstallExecute"
               Condition="NOT REMOVE=&quot;ALL&quot;" />
+      <!-- Flush the deferred stop before RemoveExistingProducts, even on a first install
+           with no related product. The package's file operations are scheduled later. -->
+      <InstallExecute Before="RemoveExistingProducts"
+                      Condition="NOT REMOVE=&quot;ALL&quot;" />
     </InstallExecuteSequence>
 
     <Feature Id="Main" Title="КРОТ" Level="1">

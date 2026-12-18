@@ -153,7 +153,19 @@ fn disable_stdio_inheritance() -> Result<()> {
 
 pub fn run() -> Result<()> {
     #[cfg(windows)]
-    disable_stdio_inheritance()?;
+    {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+        };
+
+        // SAFETY: the single flag is supported and the call takes no pointers.
+        anyhow::ensure!(
+            unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } != 0,
+            "Не удалось ограничить поиск DLL системным каталогом: {}",
+            std::io::Error::last_os_error()
+        );
+        disable_stdio_inheritance()?;
+    }
     let args = Args::parse();
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()

@@ -2,12 +2,14 @@
 use std::{
     io,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::atomic::{AtomicU64, Ordering},
+    task::{Context, Poll},
     time::Duration,
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
     time::timeout,
 };
@@ -135,18 +137,71 @@ pub async fn direct(
     pipe(inbound, outbound, counters).await
 }
 
+struct CountWrites<'a, S> {
+    stream: S,
+    written: &'a AtomicU64,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountWrites<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buffer)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountWrites<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, buffer);
+        if let Poll::Ready(Ok(bytes)) = result
+            && bytes != 0
+        {
+            self.written.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+struct OpenConnection<'a>(&'a AtomicU64);
+
+impl Drop for OpenConnection<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn pipe(
-    mut inbound: impl AsyncRead + AsyncWrite + Unpin,
-    mut outbound: TcpStream,
+    inbound: impl AsyncRead + AsyncWrite + Unpin,
+    outbound: TcpStream,
     counters: &Counters,
 ) -> io::Result<()> {
     counters.connections.fetch_add(1, Ordering::Relaxed);
-    let result = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
-    counters.connections.fetch_sub(1, Ordering::Relaxed);
-    let (sent, received) = result?;
-    counters.sent.fetch_add(sent, Ordering::Relaxed);
-    counters.received.fetch_add(received, Ordering::Relaxed);
-    Ok(())
+    let _open = OpenConnection(&counters.connections);
+    let mut inbound = CountWrites {
+        stream: inbound,
+        written: &counters.received,
+    };
+    let mut outbound = CountWrites {
+        stream: outbound,
+        written: &counters.sent,
+    };
+    tokio::io::copy_bidirectional(&mut inbound, &mut outbound)
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -216,6 +271,9 @@ mod tests {
                 app.write_all(b"ping").await.unwrap();
                 let mut answer = [0u8; 4];
                 app.read_exact(&mut answer).await.unwrap();
+                assert_eq!(counters.connections.load(Ordering::Relaxed), 1);
+                assert_eq!(counters.sent.load(Ordering::Relaxed), 4);
+                assert_eq!(counters.received.load(Ordering::Relaxed), 4);
                 drop(app);
                 answer
             };
