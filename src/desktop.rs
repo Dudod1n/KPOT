@@ -1689,7 +1689,7 @@ impl Desktop {
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt("detail_scroll")
+                    .id_salt(("detail_scroll", self.view == View::Apps))
                     .show(ui, |ui| {
                         if self.view == View::Apps {
                             self.apps_main(ui, ctx, &pal);
@@ -3579,7 +3579,8 @@ fn list_row(
                 egui::FontId::new(20.0, style::bold()),
                 pal.ink,
             );
-            let text_width = (ui.available_width() - 84.0).max(80.0);
+            let text_width =
+                (ui.available_width() - style::LEVER_WIDTH - ui.spacing().item_spacing.x).max(80.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(text_width, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
@@ -3600,6 +3601,7 @@ fn list_row(
                         )
                         .truncate(),
                     );
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     style::status_label(ui, RichText::new(status).size(14.0), tone, motion_ms, pal);
                 },
             );
@@ -3607,7 +3609,7 @@ fn list_row(
         // Text starts at the top next to the badge; the lever stays centred on the right.
         let content = ui.min_rect();
         let lever_rect = egui::Rect::from_min_max(
-            egui::pos2(content.right() - 84.0, content.top()),
+            egui::pos2(content.right() - style::LEVER_WIDTH, content.top()),
             content.max,
         );
         ui.scope_builder(
@@ -4464,6 +4466,87 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn status_in_a_narrow_list_uses_a_single_line() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(260.0, 150.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let pal = style::pal(ctx);
+                    list_row(
+                        ui,
+                        &pal,
+                        "rule",
+                        false,
+                        "П",
+                        "Правило",
+                        "Туннель D",
+                        "Остановлено",
+                        Tone::Dim,
+                        None,
+                        |ui| {
+                            style::lever(ui, false, false, pal.dim, &pal, "Включить", false)
+                                .clicked()
+                        },
+                    );
+                });
+            },
+        );
+        let status = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Остановлено" => {
+                    Some(&text.galley)
+                }
+                _ => None,
+            })
+            .expect("list status is present");
+        assert_eq!(status.rows.len(), 1);
+    }
+
+    #[test]
+    fn a_wrapped_field_label_keeps_normal_letter_spacing() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 150.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.columns(4, |columns| {
+                        field(&mut columns[0], "Адрес прослушивания", &mut String::new())
+                    });
+                });
+            },
+        );
+        let label = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Адрес прослушивания" => {
+                    Some(&text.galley)
+                }
+                _ => None,
+            })
+            .expect("form label is present");
+        assert!(label.rows.len() > 1);
+        assert!(!label.job.justify);
+    }
+
     #[test]
     fn header_actions_and_tabs_stay_on_one_row_at_supported_widths() {
         let ctx = egui::Context::default();
@@ -6689,6 +6772,59 @@ mod tests {
             },
         )]);
         snapshot
+    }
+
+    #[test]
+    fn application_card_does_not_inherit_the_tunnel_scroll_position() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.snapshot = Some(app_snapshot("running"));
+        app.selected = Some("socks".into());
+        app.selected_app = Some("rule".into());
+        app.initialized = true;
+        let size = [700.0, 500.0];
+        let tunnel_heading = "На участке · режим D";
+        let rule_heading = "На участке · правило";
+
+        app.view = View::Apps;
+        render(&mut app, &ctx, size);
+        let applications = render(&mut app, &ctx, size);
+        let top = text_rect(&applications, rule_heading)
+            .expect("application heading")
+            .top();
+
+        app.view = View::Tunnels;
+        render(&mut app, &ctx, size);
+        let tunnels = render(&mut app, &ctx, size);
+        let before = text_rect(&tunnels, tunnel_heading)
+            .expect("tunnel heading")
+            .top();
+        let mut scrolled = tunnels;
+        for _ in 0..6 {
+            scrolled = input_frame(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(570.0, 330.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -180.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+        }
+        assert!(text_rect(&scrolled, tunnel_heading).is_none_or(|rect| rect.top() < before));
+        let applications = key_frame(&mut app, &ctx, Key::Num2);
+        let actual = text_rect(&applications, rule_heading)
+            .expect("application heading after switching")
+            .top();
+        assert!(
+            (actual - top).abs() <= 1.0,
+            "application heading moved from {top} to {actual}"
+        );
     }
 
     #[test]
