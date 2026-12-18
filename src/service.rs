@@ -1223,15 +1223,18 @@ mod system {
         }
     }
 
-    /// Run by the installer as LocalSystem before it replaces the files in `directory`: a
-    /// running КРОТ there, for example a portable copy unpacked into the same folder, would
-    /// keep its older files until a reboot, and the service would start the older program.
-    /// Copies in other folders go on running.
+    /// Run by the installer as LocalSystem before it removes the old installation or replaces
+    /// files in the destination directory, which may contain a running portable copy.
     pub fn prepare_install(directory: &Path) -> Result<()> {
         ensure!(
             directory.is_absolute(),
             "Каталог установки должен быть абсолютным путём."
         );
+        if let Some(installed) = install_dir()
+            && path_key(&installed) != path_key(directory)
+        {
+            stop_processes(&installed);
+        }
         stop_processes(directory);
         Ok(())
     }
