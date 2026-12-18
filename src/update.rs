@@ -1201,6 +1201,30 @@ fn validate_package(path: &Path, helper: &Path) -> Result<(PathBuf, PackageManif
     );
     Ok((staging, manifest))
 }
+/// msiexec rejects the verbatim prefix returned by Windows canonicalize (error 1619).
+#[cfg(windows)]
+fn msiexec_path(package: &Path) -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+
+    let mut parts = package.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        bail!("Нет префикса пути установщика.");
+    };
+    let mut path = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut unc = OsString::from(r"\\");
+            unc.push(server);
+            unc.push(r"\");
+            unc.push(share);
+            unc
+        }
+        _ => bail!("Неподдерживаемый путь установщика."),
+    };
+    path.push(parts.as_path());
+    Ok(PathBuf::from(path))
+}
 /// Runs the release's Windows Installer package and waits for it. The package is held open
 /// against changes from the check of its SHA-256 until Windows Installer has read it.
 #[cfg(windows)]
@@ -1217,10 +1241,15 @@ fn install_package(package: &Path, manifest: &PackageManifest) -> Result<()> {
         size == manifest.size && hash == manifest.hash,
         "Проверка SHA-256 установщика не пройдена; обновление отменено."
     );
+    let path = msiexec_path(package)?;
+    ensure!(
+        path.is_absolute() && path.canonicalize()? == package,
+        "Путь для Windows Installer не совпадает с путём проверенного пакета."
+    );
     // Windows Installer asks for administrator rights itself and shows the package's name.
     let status = Command::new(crate::service::system_program("msiexec.exe"))
         .arg("/i")
-        .arg(package)
+        .arg(path)
         .args(["/passive", "/norestart"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1304,6 +1333,19 @@ pub async fn apply_package(manifest: &Path) -> Result<()> {
 #[cfg(test)]
 mod install_tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn msiexec_uses_ordinary_drive_and_unc_paths() {
+        for (verbatim, ordinary) in [
+            (r"\\?\C:\Новая папка\КРОТ.msi", r"C:\Новая папка\КРОТ.msi"),
+            (r"\\?\UNC\сервер\файлы\КРОТ.msi", r"\\сервер\файлы\КРОТ.msi"),
+        ] {
+            assert_eq!(
+                msiexec_path(Path::new(verbatim)).unwrap(),
+                Path::new(ordinary)
+            );
+        }
+    }
     fn prepared_package() -> PreparedUpdate {
         let staging = tempfile::Builder::new()
             .prefix(".krot-update-")
