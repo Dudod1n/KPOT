@@ -16,10 +16,13 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::metrics::{Summary, Windowed};
+use krot_udp_proto::metrics::Histogram;
 
 /// Pause between pings, and how long a ping may wait for its answer before it counts as lost.
 pub const PING_INTERVAL: Duration = Duration::from_secs(10);
 pub const PING_TIMEOUT: Duration = Duration::from_secs(5);
+const ACTIVE_PING_INTERVAL: Duration = Duration::from_secs(3);
+const HEALTH_LOSS_WINDOW: Duration = Duration::from_secs(120);
 /// The first ping goes out soon after connecting, so that the delay shows at once.
 const FIRST_PING: Duration = Duration::from_secs(1);
 /// How often the traffic counters are read, and the span the current rate is measured over.
@@ -68,6 +71,31 @@ pub struct LinkStats {
     pub tx_total: u64,
 }
 
+/// Measurements since the last diagnostic record, with RTT in microseconds and rates in bits/s.
+#[derive(Debug, Serialize)]
+pub(crate) struct JournalSample {
+    interval_ms: u64,
+    p50_us: Option<u64>,
+    p95_us: Option<u64>,
+    ping_sent: u64,
+    ping_lost: u64,
+    rx_bps: u64,
+    tx_bps: u64,
+    stalls: u64,
+    reconnects: u64,
+    uptime_s: u64,
+}
+
+#[derive(Debug)]
+struct JournalBaseline {
+    at: Instant,
+    bytes: (u64, u64),
+    ping_sent: u64,
+    ping_lost: u64,
+    stalls: u64,
+    reconnects: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LinkEvent {
@@ -105,6 +133,10 @@ pub struct Meter {
     received_at: Option<Instant>,
     sent_at: Option<Instant>,
     answered_at: Option<Instant>,
+    latest_rtt: Option<Duration>,
+    health_pings: VecDeque<(Instant, bool)>,
+    journal_baseline: JournalBaseline,
+    journal_rtt: Histogram,
 }
 
 impl Meter {
@@ -127,6 +159,17 @@ impl Meter {
             received_at: None,
             sent_at: None,
             answered_at: None,
+            latest_rtt: None,
+            health_pings: VecDeque::new(),
+            journal_baseline: JournalBaseline {
+                at: now,
+                bytes: (0, 0),
+                ping_sent: 0,
+                ping_lost: 0,
+                stalls: 0,
+                reconnects: 0,
+            },
+            journal_rtt: Histogram::default(),
         }
     }
     fn wall(&self, at: Instant) -> f64 {
@@ -152,7 +195,11 @@ impl Meter {
         self.received_at = None;
         self.sent_at = None;
         self.answered_at = None;
+        self.latest_rtt = None;
+        self.health_pings.clear();
         if self.sessions == 1 {
+            // The first window starts after authentication, when forwarding can begin.
+            self.journal_baseline.at = at;
             self.event(at, "connected", "Сессия установлена.".into());
         } else {
             let detail = format!("Переподключение № {}.", self.sessions - 1);
@@ -173,6 +220,7 @@ impl Meter {
         }
         self.ping_sent += 1;
         self.rtt.record(rtt);
+        self.journal_rtt.record(rtt);
         if self.recent.len() == JITTER_SAMPLES {
             self.recent.pop_front();
         }
@@ -180,6 +228,8 @@ impl Meter {
             .push_back(u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX));
         self.losses_in_row = 0;
         self.answered_at = Some(at);
+        self.latest_rtt = Some(rtt);
+        self.record_health_ping(at, false);
         self.recover(at);
     }
     pub fn ping_lost(&mut self, at: Instant) {
@@ -189,8 +239,52 @@ impl Meter {
         self.ping_sent += 1;
         self.ping_lost += 1;
         self.losses_in_row += 1;
+        self.record_health_ping(at, true);
         if self.losses_in_row >= STALL_LOSSES {
             self.stall_begins(at, Cause::Losses);
+        }
+    }
+    fn record_health_ping(&mut self, at: Instant, lost: bool) {
+        self.health_pings.push_back((at, lost));
+        while self
+            .health_pings
+            .front()
+            .is_some_and(|(first, _)| at.saturating_duration_since(*first) > HEALTH_LOSS_WINDOW)
+        {
+            self.health_pings.pop_front();
+        }
+    }
+    fn signals(&self, at: Instant) -> SessionSignals {
+        let last_response = self
+            .connected
+            .into_iter()
+            .chain(self.answered_at)
+            .chain(self.received_at)
+            .max()
+            .unwrap_or(at);
+        let silence = at.saturating_duration_since(last_response);
+        let (recent_pings, recent_losses) = self
+            .health_pings
+            .iter()
+            .rev()
+            .take_while(|(first, _)| at.saturating_duration_since(*first) <= HEALTH_LOSS_WINDOW)
+            .fold((0, 0), |(pings, lost), (_, failure)| {
+                (pings + 1, lost + u32::from(*failure))
+            });
+        let (rx_bps, tx_bps) = self.rates(at);
+        SessionSignals {
+            // A delayed timer alone is not evidence that the peer stopped answering.
+            silence: if self.losses_in_row != 0 {
+                silence
+            } else {
+                Duration::ZERO
+            },
+            rtt: self.latest_rtt,
+            consecutive_losses: self.losses_in_row,
+            recent_pings,
+            recent_losses,
+            rx_bps,
+            tx_bps,
         }
     }
     /// Reads the forwardings' byte counters, once a second.
@@ -260,12 +354,14 @@ impl Meter {
         else {
             return (0, 0);
         };
-        let span = last.saturating_duration_since(first).as_secs_f64();
-        if span <= 0.0 || at.saturating_duration_since(last) > 3 * SAMPLE_INTERVAL {
+        let span = last.saturating_duration_since(first);
+        if at.saturating_duration_since(last) > 3 * SAMPLE_INTERVAL {
             return (0, 0);
         }
-        let rate = |from: u64, to: u64| (to.saturating_sub(from) as f64 * 8.0 / span) as u64;
-        (rate(rx0, rx1), rate(tx0, tx1))
+        (
+            bits_per_second(rx1.saturating_sub(rx0), span),
+            bits_per_second(tx1.saturating_sub(tx0), span),
+        )
     }
     fn jitter_us(&self) -> Option<u64> {
         if self.recent.len() < 2 {
@@ -300,6 +396,43 @@ impl Meter {
             tx_total,
         }
     }
+
+    fn take_journal_sample(&mut self, at: Instant, bytes: (u64, u64)) -> Option<JournalSample> {
+        let reconnects = self.sessions.saturating_sub(1);
+        let before = std::mem::replace(
+            &mut self.journal_baseline,
+            JournalBaseline {
+                at,
+                bytes,
+                ping_sent: self.ping_sent,
+                ping_lost: self.ping_lost,
+                stalls: self.stalls,
+                reconnects,
+            },
+        );
+        let rtt = std::mem::take(&mut self.journal_rtt);
+        let connected = self.connected?;
+        let span = at.saturating_duration_since(before.at);
+        Some(JournalSample {
+            interval_ms: u64::try_from(span.as_millis()).unwrap_or(u64::MAX),
+            p50_us: rtt.quantile_us(0.50),
+            p95_us: rtt.quantile_us(0.95),
+            ping_sent: self.ping_sent - before.ping_sent,
+            ping_lost: self.ping_lost - before.ping_lost,
+            rx_bps: bits_per_second(bytes.0.saturating_sub(before.bytes.0), span),
+            tx_bps: bits_per_second(bytes.1.saturating_sub(before.bytes.1), span),
+            stalls: self.stalls - before.stalls,
+            reconnects: reconnects - before.reconnects,
+            uptime_s: at.saturating_duration_since(connected).as_secs(),
+        })
+    }
+}
+
+fn bits_per_second(bytes: u64, span: Duration) -> u64 {
+    if span.is_zero() {
+        return 0;
+    }
+    (bytes as f64 * 8.0 / span.as_secs_f64()) as u64
 }
 
 /// Bytes through a tunnel's forwardings. Shared by every forwarded connection, so it holds
@@ -308,9 +441,22 @@ impl Meter {
 pub struct Counters {
     rx: AtomicU64,
     tx: AtomicU64,
+    total: Option<Arc<Counters>>,
 }
 
 impl Counters {
+    fn add_rx(&self, bytes: u64) {
+        self.rx.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(total) = &self.total {
+            total.rx.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+    fn add_tx(&self, bytes: u64) {
+        self.tx.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(total) = &self.total {
+            total.tx.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
     pub fn totals(&self) -> (u64, u64) {
         (
             self.rx.load(Ordering::Relaxed),
@@ -341,7 +487,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
         let read = buf.filled().len().saturating_sub(before);
         if read > 0 {
-            self.counters.rx.fetch_add(read as u64, Ordering::Relaxed);
+            self.counters.add_rx(read as u64);
         }
         result
     }
@@ -354,10 +500,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(written)) = result {
-            self.counters
-                .tx
-                .fetch_add(written as u64, Ordering::Relaxed);
+        if let Poll::Ready(Ok(written)) = result
+            && written > 0
+        {
+            self.counters.add_tx(written as u64);
         }
         result
     }
@@ -367,6 +513,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
+}
+
+/// Measurements of the current session, independent of draining sessions' transfers.
+pub(crate) struct SessionSignals {
+    pub(crate) silence: Duration,
+    pub(crate) rtt: Option<Duration>,
+    pub(crate) consecutive_losses: u32,
+    pub(crate) recent_pings: u32,
+    pub(crate) recent_losses: u32,
+    pub(crate) rx_bps: u64,
+    pub(crate) tx_bps: u64,
 }
 
 /// The measurement of one tunnel from its start to its stop, across reconnects.
@@ -407,6 +564,16 @@ impl Link {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+    /// Each SSH session has its own traffic readings while tunnel totals stay cumulative.
+    pub(crate) fn session_counters(&self) -> Arc<Counters> {
+        Arc::new(Counters {
+            total: Some(self.counters.clone()),
+            ..Counters::default()
+        })
+    }
+    pub(crate) fn signals(&self) -> SessionSignals {
+        self.meter().signals(Instant::now())
+    }
     pub fn connected(&self) {
         self.meter().connected(Instant::now());
     }
@@ -417,10 +584,21 @@ impl Link {
         let (rx, tx) = self.counters.totals();
         self.meter().stats(Instant::now(), rx, tx)
     }
+    pub(crate) fn take_journal_sample(&self) -> Option<JournalSample> {
+        self.meter()
+            .take_journal_sample(Instant::now(), self.counters.totals())
+    }
     /// Pings the session and reads the counters until `ping` reports the session gone. `ping`
     /// resolves `true` on an answer; one without an answer in `PING_TIMEOUT` counts as lost
     /// and leaves the session alone.
-    pub async fn probe<P, F>(&self, mut ping: P)
+    pub async fn probe<P, F>(&self, ping: P)
+    where
+        P: FnMut() -> F,
+        F: Future<Output = bool>,
+    {
+        self.probe_session(&self.counters, ping).await;
+    }
+    pub(crate) async fn probe_session<P, F>(&self, counters: &Counters, mut ping: P)
     where
         P: FnMut() -> F,
         F: Future<Output = bool>,
@@ -429,8 +607,14 @@ impl Link {
             let mut next = Instant::now() + FIRST_PING;
             loop {
                 tokio::time::sleep_until(next).await;
-                next += PING_INTERVAL;
                 let sent = Instant::now();
+                let active = self.meter().rates(sent) != (0, 0);
+                next = sent
+                    + if active {
+                        ACTIVE_PING_INTERVAL
+                    } else {
+                        PING_INTERVAL
+                    };
                 match tokio::time::timeout(PING_TIMEOUT, ping()).await {
                     Ok(true) => {
                         let now = Instant::now();
@@ -446,7 +630,7 @@ impl Link {
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                let (rx, tx) = self.counters.totals();
+                let (rx, tx) = counters.totals();
                 self.meter().sample(Instant::now(), rx, tx);
             }
         };

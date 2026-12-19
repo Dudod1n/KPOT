@@ -61,6 +61,73 @@ fn rtt_quantiles_forget_pings_older_than_the_window() {
 }
 
 #[test]
+fn diagnostic_samples_measure_only_the_current_window() {
+    let mut run = Run::new();
+    run.traffic(30, 500, 300);
+    run.meter.ping_answered(run.at, 20 * MS);
+    run.meter.ping_lost(run.at);
+    run.meter.ping_lost(run.at);
+    run.meter.disconnected(run.at, "SSH closed");
+    run.meter.connected(run.at);
+    run.traffic(30, 500, 300);
+    run.meter.ping_answered(run.at, 40 * MS);
+    let first = run
+        .meter
+        .take_journal_sample(run.at, (run.rx, run.tx))
+        .unwrap();
+    assert_eq!(first.interval_ms, 60_000);
+    assert_eq!((first.p50_us, first.p95_us), (Some(20_000), Some(40_000)));
+    assert_eq!((first.ping_sent, first.ping_lost), (4, 2));
+    assert_eq!((first.rx_bps, first.tx_bps), (4_000, 2_400));
+    assert_eq!((first.stalls, first.reconnects, first.uptime_s), (1, 1, 30));
+
+    run.traffic(60, 0, 0);
+    let second = run
+        .meter
+        .take_journal_sample(run.at, (run.rx, run.tx))
+        .unwrap();
+    assert_eq!((second.p50_us, second.p95_us), (None, None));
+    assert_eq!((second.ping_sent, second.ping_lost), (0, 0));
+    assert_eq!((second.rx_bps, second.tx_bps), (0, 0));
+    assert_eq!(
+        (second.stalls, second.reconnects, second.uptime_s),
+        (0, 0, 90)
+    );
+    assert_eq!(
+        run.stats().rtt.count,
+        2,
+        "recording leaves link stats intact"
+    );
+}
+
+#[test]
+fn a_disconnected_tunnel_skips_the_record_and_starts_a_new_window() {
+    let mut run = Run::new();
+    run.traffic(10, 500, 300);
+    run.meter.ping_answered(run.at, 20 * MS);
+    run.meter.disconnected(run.at, "SSH closed");
+    run.traffic(50, 0, 0);
+    assert!(
+        run.meter
+            .take_journal_sample(run.at, (run.rx, run.tx))
+            .is_none()
+    );
+    run.traffic(20, 0, 0);
+    run.meter.connected(run.at);
+    run.traffic(40, 0, 0);
+    let next = run
+        .meter
+        .take_journal_sample(run.at, (run.rx, run.tx))
+        .unwrap();
+    assert_eq!(next.interval_ms, 60_000);
+    assert_eq!(next.ping_sent, 0);
+    assert_eq!(next.p50_us, None);
+    assert_eq!(next.rx_bps, 0);
+    assert_eq!(next.reconnects, 1);
+    assert_eq!(next.uptime_s, 40);
+}
+
+#[test]
 fn jitter_is_the_mean_change_between_consecutive_pings() {
     let mut run = Run::new();
     assert_eq!(run.stats().jitter_us, None);

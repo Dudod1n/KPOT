@@ -17,6 +17,7 @@ use std::{
 use zeroize::Zeroize;
 
 mod apps_view;
+mod card_metrics;
 #[cfg(test)]
 mod screenshots;
 mod style;
@@ -24,7 +25,6 @@ mod test_view;
 use apps_view::{AppForm, app_form_view};
 use style::Pal;
 
-const FRAME_TIME: Duration = Duration::from_millis(180);
 const POLL_TIME: Duration = Duration::from_millis(450);
 const MAX_DESKTOP_PREFERENCES_BYTES: usize = 4096;
 const CLOSE_PREFERENCE_ERROR: &str =
@@ -57,7 +57,10 @@ pub fn run(
     eframe::run_native(
         "КРОТ",
         native_options(),
-        Box::new(move |cc| Ok(build(store, client, runtime, no_splash, true, &cc.egui_ctx))),
+        Box::new(move |cc| {
+            fit_initial_window(&cc.egui_ctx);
+            Ok(build(store, client, runtime, no_splash, true, &cc.egui_ctx))
+        }),
     )
     .map_err(|error| anyhow::anyhow!("Не удалось открыть окно КРОТа: {error}"))
 }
@@ -104,6 +107,7 @@ pub fn show_error(message: String) -> anyhow::Result<()> {
         "КРОТ — ошибка запуска",
         native_options(),
         Box::new(move |cc| {
+            fit_initial_window(&cc.egui_ctx);
             configure(&cc.egui_ctx, "dark");
             Ok(Box::new(ErrorWindow(message)))
         }),
@@ -111,14 +115,53 @@ pub fn show_error(message: String) -> anyhow::Result<()> {
     .map_err(|error| anyhow::anyhow!("Не удалось показать ошибку запуска: {error}"))
 }
 
+const DEFAULT_WINDOW_SIZE: egui::Vec2 = egui::vec2(1280.0, 720.0);
+const MIN_WINDOW_SIZE: egui::Vec2 = egui::vec2(700.0, 500.0);
+const WINDOW_ASPECT: egui::Vec2 = egui::vec2(16.0, 9.0);
+
 pub(crate) fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(crate::icons::app_icon())
-            .with_inner_size([1000.0, 800.0])
-            .with_min_inner_size([700.0, 500.0]),
+            .with_inner_size(DEFAULT_WINDOW_SIZE)
+            .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()
     }
+}
+
+/// The monitor and frame measurements from egui are already scaled to logical points.
+pub(crate) fn fit_initial_window(ctx: &egui::Context) {
+    let target = ctx.input(|input| {
+        let viewport = input.viewport();
+        if viewport.maximized == Some(true) || viewport.fullscreen == Some(true) {
+            return None;
+        }
+        let inner = viewport.inner_rect?.size();
+        let frame = viewport
+            .outer_rect
+            .map_or(egui::Vec2::ZERO, |outer| outer.size() - inner);
+        let target = fitted_window_size(viewport.monitor_size?, frame)?;
+        ((target - inner).abs().max_elem() >= 1.0).then_some(target)
+    });
+    if let Some(target) = target {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+    }
+}
+
+fn fitted_window_size(monitor: egui::Vec2, frame: egui::Vec2) -> Option<egui::Vec2> {
+    // Let the platform's initial clamp stand if the monitor cannot fit the minimum at all.
+    if monitor.x < MIN_WINDOW_SIZE.x || monitor.y < MIN_WINDOW_SIZE.y {
+        return None;
+    }
+    // The frame may not be reported before the first paint. Leave space for it and for
+    // a desktop panel, since the viewport reports the whole monitor, including panels.
+    let decorations = frame.max(egui::vec2(16.0, 32.0));
+    let desktop_panel = egui::vec2(0.0, 40.0);
+    let available = (monitor - decorations - desktop_panel)
+        .max(MIN_WINDOW_SIZE)
+        .min(DEFAULT_WINDOW_SIZE);
+    let steps = (available / WINDOW_ASPECT).min_elem().floor();
+    Some((WINDOW_ASPECT * steps).max(MIN_WINDOW_SIZE))
 }
 
 /// Смысловой цвет интерфейса; конкретный цвет выбирает `tone` по теме.
@@ -296,13 +339,13 @@ pub(crate) fn configure(ctx: &egui::Context, theme: &str) {
 
 fn state_label(state: &str) -> (&'static str, Tone) {
     match state {
-        "running" => ("↟ Работает", Tone::Ok),
-        "connecting" => ("◷ Подключение…", Tone::Warn),
-        "reconnecting" => ("◷ Восстановление…", Tone::Warn),
-        "waiting" => ("! Нужно ваше участие", Tone::Warn),
-        "error" => ("! Ошибка", Tone::Error),
-        "stopped" => ("○ Остановлен", Tone::Dim),
-        _ => ("◌ Создан", Tone::Dim),
+        "running" => ("Работает", Tone::Ok),
+        "connecting" => ("Подключение…", Tone::Warn),
+        "reconnecting" => ("Восстановление…", Tone::Warn),
+        "waiting" => ("Нужно ваше участие", Tone::Warn),
+        "error" => ("Ошибка", Tone::Error),
+        "stopped" => ("Остановлен", Tone::Dim),
+        _ => ("Создан", Tone::Dim),
     }
 }
 
@@ -416,10 +459,13 @@ pub(crate) struct Desktop {
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
     snapshot: Option<Snapshot>,
+    card_rates: card_metrics::Rates,
     last_activation: u64,
     selected: Option<String>,
     view: View,
     selected_app: Option<String>,
+    reveal_tunnel_selection: bool,
+    reveal_app_selection: bool,
     busy_apps: HashSet<String>,
     fetching_components: bool,
     divert_auto_tried: bool,
@@ -457,12 +503,17 @@ enum View {
     Apps,
 }
 
+enum LogTarget {
+    Tunnel(String),
+    App(String),
+}
+
 enum Dialog {
     Form(Box<TunnelForm>),
     AppForm(Box<AppForm>),
     Settings(SettingsDraft),
     Prompt(Box<PromptDialog>),
-    Logs(String),
+    Logs(LogTarget),
     Help,
     About,
     Splash,
@@ -874,10 +925,13 @@ impl Desktop {
             tx,
             rx,
             snapshot: None,
+            card_rates: card_metrics::Rates::default(),
             last_activation: 0,
             selected: None,
             view: View::Tunnels,
             selected_app: None,
+            reveal_tunnel_selection: false,
+            reveal_app_selection: false,
             busy_apps: HashSet::new(),
             fetching_components: false,
             divert_auto_tried: false,
@@ -930,12 +984,17 @@ impl Desktop {
         });
     }
     fn poll(&mut self, ctx: &egui::Context) {
-        if self.polling || Instant::now() < self.next_poll {
+        if self.polling {
             return;
         }
         let Some(backend) = &self.backend else {
             return;
         };
+        let delay = self.next_poll.saturating_duration_since(Instant::now());
+        if !delay.is_zero() {
+            ctx.request_repaint_after(delay);
+            return;
+        }
         self.polling = true;
         let (client, tx, ctx) = (backend.client.clone(), self.tx.clone(), ctx.clone());
         backend.runtime.spawn(async move {
@@ -1058,19 +1117,17 @@ impl Desktop {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                             }
-                            if self.selected.as_ref().is_none_or(|id| {
-                                !snapshot.config.tunnels.iter().any(|t| &t.id == id)
-                            }) {
-                                self.selected =
-                                    snapshot.config.tunnels.first().map(|t| t.id.clone());
-                            }
-                            if self
+                            let choose_tunnel = self.selected.as_ref().is_none_or(|id| {
+                                !snapshot
+                                    .config
+                                    .tunnels
+                                    .iter()
+                                    .any(|tunnel| &tunnel.id == id)
+                            });
+                            let choose_app = self
                                 .selected_app
                                 .as_ref()
-                                .is_none_or(|id| !snapshot.apps.iter().any(|rule| &rule.id == id))
-                            {
-                                self.selected_app = snapshot.apps.first().map(|r| r.id.clone());
-                            }
+                                .is_none_or(|id| !snapshot.apps.iter().any(|rule| &rule.id == id));
                             self.deferred.retain(|id| {
                                 snapshot.prompts.values().any(|prompt| &prompt.id == id)
                             });
@@ -1096,9 +1153,17 @@ impl Desktop {
                             {
                                 self.dialog = None;
                             }
+                            self.card_rates.record(&snapshot, Instant::now());
                             self.snapshot = Some(*snapshot);
+                            if choose_tunnel {
+                                self.move_selection(0);
+                            }
+                            if choose_app {
+                                self.move_app_selection(0);
+                            }
                         }
                         Err(error) => {
+                            self.card_rates.clear();
                             if self.snapshot.is_some()
                                 && !self.update.as_ref().is_some_and(UpdateDialog::busy)
                                 && !matches!(&self.confirm, Some(Confirm::CloseNotice { busy, error, .. }) if *busy || !error.is_empty())
@@ -1167,10 +1232,18 @@ impl Desktop {
                             match operation {
                                 Operation::SaveForm(id) => {
                                     self.selected = Some(id);
+                                    if self.selected_tunnel().is_none() {
+                                        self.filter = Group::All;
+                                    }
+                                    self.reveal_tunnel_selection = true;
                                     self.dialog = None;
                                 }
                                 Operation::SaveApp(id) => {
                                     self.selected_app = Some(id);
+                                    if self.selected_app().is_none() {
+                                        self.app_filter = Group::All;
+                                    }
+                                    self.reveal_app_selection = true;
                                     self.dialog = None;
                                 }
                                 Operation::Delete => {
@@ -1251,16 +1324,21 @@ impl Desktop {
                 .unwrap_or("idle")
         }
     }
-    /// Milliseconds since start for animations, or `None` when «Анимация кротов» is off.
-    /// Whether blinking lights are lit now; always lit when motion is off.
-    fn blink_on(&self) -> bool {
-        self.anim_ms().is_none_or(|ms| ms / 600 % 2 == 0)
-    }
+    /// Milliseconds since start when interface animation is enabled.
     fn anim_ms(&self) -> Option<u128> {
         self.snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.config.settings.motion)
             .then(|| self.started.elapsed().as_millis())
+    }
+    fn tunnel_in_filter(&self, tunnel: &Tunnel) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            in_filter(
+                snapshot.config.tunnels.len(),
+                self.filter,
+                Self::tunnel_group(self.state(tunnel)),
+            )
+        })
     }
     fn selected_tunnel(&self) -> Option<Tunnel> {
         self.snapshot
@@ -1269,6 +1347,7 @@ impl Desktop {
             .tunnels
             .iter()
             .find(|tunnel| Some(&tunnel.id) == self.selected.as_ref())
+            .filter(|tunnel| self.tunnel_in_filter(tunnel))
             .cloned()
     }
     fn toggle(&mut self, ctx: &egui::Context, tunnel: &Tunnel) {
@@ -1427,29 +1506,14 @@ impl Desktop {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let tunnels = &snapshot.config.tunnels;
-        // Only the rows the list shows: a hidden tunnel must not be selected or toggled.
-        let shown: Vec<&str> = tunnels
+        let rows = snapshot
+            .config
+            .tunnels
             .iter()
-            .filter(|tunnel| {
-                self.selected.as_ref() == Some(&tunnel.id)
-                    || in_filter(
-                        tunnels.len(),
-                        self.filter,
-                        Self::tunnel_group(self.state(tunnel)),
-                    )
-            })
-            .map(|tunnel| tunnel.id.as_str())
-            .collect();
-        if shown.is_empty() {
-            return;
-        }
-        let index = shown
-            .iter()
-            .position(|id| Some(*id) == self.selected.as_deref())
-            .unwrap_or(0);
-        let next = index.saturating_add_signed(delta).min(shown.len() - 1);
-        self.selected = Some(shown[next].to_owned());
+            .map(|tunnel| (tunnel.id.as_str(), self.tunnel_in_filter(tunnel)));
+        let selected = move_in_filtered_list(rows, self.selected.as_deref(), delta);
+        self.reveal_tunnel_selection |= self.selected != selected;
+        self.selected = selected;
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if self.confirm.is_some() || self.dialog.is_some() || self.update.is_some() {
@@ -1497,6 +1561,9 @@ impl Desktop {
                 if pressed(Key::E) {
                     self.dialog = Some(Dialog::AppForm(Box::new(AppForm::new(Some(rule.clone())))));
                 }
+                if pressed(Key::L) {
+                    self.dialog = Some(Dialog::Logs(LogTarget::App(rule.id.clone())));
+                }
                 if pressed(Key::Delete) {
                     self.confirm = Some(Confirm::DeleteApp {
                         id: rule.id,
@@ -1517,7 +1584,7 @@ impl Desktop {
                 )))));
             }
             if pressed(Key::L) {
-                self.dialog = Some(Dialog::Logs(tunnel.id.clone()));
+                self.dialog = Some(Dialog::Logs(LogTarget::Tunnel(tunnel.id.clone())));
             }
             if pressed(Key::Delete) {
                 self.confirm = Some(Confirm::Delete {
@@ -1536,21 +1603,38 @@ impl Desktop {
                     .inner_margin(egui::Margin::symmetric(20, 10)),
             )
             .show(ctx, |ui| {
-                let mut narrow = true;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    style::mole(ui, 2.0, style::Pose::default(), &pal);
-                    ui.label(
-                        RichText::new("КРОТ / ДИСПЕТЧЕРСКАЯ")
+                    let tabs = [(View::Tunnels, "1 Туннели"), (View::Apps, "2 Приложения")];
+                    let title = |label| {
+                        RichText::new(label)
                             .family(style::bold())
                             .size(18.0)
-                            .color(pal.ink),
-                    );
+                            .color(pal.ink)
+                    };
+                    style::mole(ui, 2.0, style::Pose::default(), &pal);
+                    let long_title = title("КРОТ / ДИСПЕТЧЕРСКАЯ");
+                    let tabs_width = tabs
+                        .iter()
+                        .map(|&(_, label)| {
+                            header_button_width(ui, RichText::new(label).family(style::bold()))
+                        })
+                        .sum::<f32>();
+                    let min_width =
+                        header_text_width(ui, long_title.clone(), egui::TextStyle::Body)
+                            + tabs_width
+                            + header_actions_width(ui, HEADER_KEYS)
+                            + 8.0
+                            + 4.0 * ui.spacing().item_spacing.x;
+                    if ui.available_width() >= min_width {
+                        ui.label(long_title);
+                    } else {
+                        ui.label(title("КРОТ"))
+                            .on_hover_text("КРОТ / ДИСПЕТЧЕРСКАЯ");
+                    }
                     ui.add_space(8.0);
-                    for (view, label) in
-                        [(View::Tunnels, "1 Туннели"), (View::Apps, "2 Приложения")]
-                    {
+                    for (view, label) in tabs {
                         if ui
                             .add(style::choice(label, self.view == view, &pal))
                             .clicked()
@@ -1558,22 +1642,10 @@ impl Desktop {
                             self.view = view;
                         }
                     }
-                    let actions_id = header_actions_id();
-                    let need = ctx
-                        .data(|data| data.get_temp::<f32>(actions_id))
-                        .unwrap_or(0.0);
-                    if ui.available_width() >= need {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.header_actions(ui, ctx, &pal);
-                        });
-                        narrow = false;
-                    }
-                });
-                if narrow {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.header_actions(ui, ctx, &pal);
                     });
-                }
+                });
             });
         self.summary(ctx, &pal);
         if !self.error.is_empty() {
@@ -1617,7 +1689,7 @@ impl Desktop {
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt("detail_scroll")
+                    .id_salt(("detail_scroll", self.view == View::Apps))
                     .show(ui, |ui| {
                         if self.view == View::Apps {
                             self.apps_main(ui, ctx, &pal);
@@ -1626,7 +1698,11 @@ impl Desktop {
                                 ui.set_width(ui.available_width());
                                 self.detail(ui, ctx, &tunnel, &pal);
                             });
-                        } else {
+                        } else if self
+                            .snapshot
+                            .as_ref()
+                            .is_none_or(|snapshot| snapshot.config.tunnels.is_empty())
+                        {
                             style::card(&pal).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 style::caps(ui, "На участке", pal.dim);
@@ -1647,16 +1723,22 @@ impl Desktop {
     }
     /// Header actions from the right edge: version, then Q, ?, S and N.
     fn header_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Pal) {
-        ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
-        ui.spacing_mut().item_spacing.x = 6.0;
+        let apps = self.view == View::Apps;
+        let labels = [
+            "Q Выход",
+            "? Справка",
+            "S Настройки",
+            if apps {
+                "N Новое правило"
+            } else {
+                "N Новый туннель"
+            },
+        ];
+        let compact = ui.available_width() < header_actions_width(ui, labels);
         let version_response = ui
             .add_enabled(
                 self.dialog.is_none() && self.confirm.is_none() && self.update.is_none(),
-                egui::Link::new(
-                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                        .monospace()
-                        .color(pal.dim),
-                ),
+                egui::Link::new(RichText::new(HEADER_VERSION).monospace().color(pal.dim)),
             )
             .on_hover_text("О программе");
         if version_response.clicked() {
@@ -1668,58 +1750,43 @@ impl Desktop {
             });
             self.dialog = Some(Dialog::About);
         }
-        if ui.add(style::secondary("Q Выход", pal)).clicked() {
+        let button = |ui: &mut egui::Ui, enabled, index: usize| {
+            let full = labels[index];
+            let label = if compact { HEADER_KEYS[index] } else { full };
+            let response = ui.add_enabled(enabled, style::secondary(label, pal));
+            if compact {
+                response
+                    .on_hover_text(full)
+                    .on_disabled_hover_text(full)
+                    .clicked()
+            } else {
+                response.clicked()
+            }
+        };
+        if button(ui, true, 0) {
             self.request_exit();
         }
-        if ui.add(style::secondary("? Справка", pal)).clicked() {
+        if button(ui, true, 1) {
             self.dialog = Some(Dialog::Help);
         }
-        if ui
-            .add_enabled(
-                self.snapshot.is_some(),
-                style::secondary("S Настройки", pal),
-            )
-            .clicked()
-        {
+        if button(ui, self.snapshot.is_some(), 2) {
             self.open_settings(ctx);
         }
-        let apps = self.view == View::Apps;
-        if ui
-            .add_enabled(
-                self.snapshot.is_some(),
-                style::secondary(
-                    if apps {
-                        "N Новое правило"
-                    } else {
-                        "N Новый туннель"
-                    },
-                    pal,
-                ),
-            )
-            .clicked()
-        {
+        if button(ui, self.snapshot.is_some(), 3) {
             self.dialog = Some(if apps {
                 Dialog::AppForm(Box::new(AppForm::new(None)))
             } else {
                 Dialog::Form(Box::new(TunnelForm::new(None)))
             });
         }
-        // The first pass only measures; layout settles before anything is shown or clicked.
-        let width = ui.min_rect().width() + 12.0;
-        let id = header_actions_id();
-        let known = ctx.data(|data| data.get_temp::<f32>(id));
-        if known.is_none_or(|known| (known - width).abs() > 0.5) {
-            ctx.data_mut(|data| data.insert_temp(id, width));
-            ctx.request_discard("header actions measured");
-        }
     }
     /// The line under the header: state lights, «РАБОТАЮТ N ИЗ M» and, for long lists, filters.
     fn summary(&mut self, ctx: &egui::Context, pal: &Pal) {
         let apps = self.view == View::Apps;
         let (lamps, running) = if apps {
-            self.app_lamps(pal)
+            self.app_lamps()
         } else {
-            self.tunnel_lamps(pal)
+            self.tunnel_lamps()
         };
         let total = lamps.len();
         // The same group the «Ждут» / «Без туннеля» filter shows, so both numbers agree.
@@ -1727,7 +1794,7 @@ impl Desktop {
             .iter()
             .filter(|lamp| lamp.group == Group::Attention)
             .count();
-        let blink_on = self.blink_on();
+        let motion_ms = self.anim_ms();
         let mut refiltered = false;
         egui::TopBottomPanel::top("summary")
             .frame(
@@ -1741,7 +1808,7 @@ impl Desktop {
                 ui.horizontal_wrapped(|ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     if total > 0 {
-                        style::lamps(ui, &lamps, blink_on, pal);
+                        style::lamps(ui, &lamps, motion_ms, pal);
                         ui.add_space(6.0);
                     }
                     ui.label(
@@ -1755,19 +1822,19 @@ impl Desktop {
                         .color(pal.ink),
                     );
                     if waiting > 0 {
-                        ui.label(
-                            RichText::new(if apps {
-                                format!("! Без туннеля: {waiting}")
+                        ui.colored_label(
+                            pal.warn,
+                            if apps {
+                                format!("Без туннеля: {waiting}")
                             } else {
-                                format!("! Ждут участия: {waiting}")
-                            })
-                            .color(pal.warn),
+                                format!("Ждут участия: {waiting}")
+                            },
                         );
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    if total > style::LONG_LIST {
+                    let hint = if total > style::LONG_LIST {
                         let filter = if apps {
                             &mut self.app_filter
                         } else {
@@ -1800,56 +1867,30 @@ impl Desktop {
                                 refiltered = true;
                             }
                         }
+                        apps.then_some("L Журнал")
+                    } else if apps {
+                        Some("↑ ↓ Выбор · Space Вкл / выкл · L Журнал · 1 2 Вкладки")
                     } else {
-                        ui.label(
-                            RichText::new(if apps {
-                                "↑ ↓ Выбор · Space Вкл / выкл · 1 2 Вкладки"
-                            } else {
-                                "↑ ↓ Выбор · Space Пуск / стоп · Enter Запрос · L Журнал"
-                            })
-                            .size(13.0)
-                            .color(pal.dim),
-                        );
+                        Some("↑ ↓ Выбор · Space Пуск / стоп · Enter Запрос · L Журнал")
+                    };
+                    if let Some(hint) = hint {
+                        ui.label(RichText::new(hint).size(13.0).color(pal.dim));
                     }
                 });
             });
-        // A selection the new filter hides moves to the first row of the filter; with none
-        // it stays, and its row with it.
         if refiltered {
             if apps {
-                let hidden = self.selected_app().is_some_and(|rule| {
-                    let rules = self
-                        .snapshot
-                        .as_ref()
-                        .map_or(0, |snapshot| snapshot.apps.len());
-                    !in_filter(
-                        rules,
-                        self.app_filter,
-                        Self::app_group(&rule, self.app_state(&rule)),
-                    )
-                });
-                if hidden {
-                    let kept = self.selected_app.take();
+                if self.selected_app().is_none() {
+                    self.selected_app = None;
                     self.move_app_selection(0);
-                    self.selected_app = self.selected_app.take().or(kept);
                 }
+                self.reveal_app_selection = true;
             } else {
-                let hidden = self.selected_tunnel().is_some_and(|tunnel| {
-                    let tunnels = self
-                        .snapshot
-                        .as_ref()
-                        .map_or(0, |snapshot| snapshot.config.tunnels.len());
-                    !in_filter(
-                        tunnels,
-                        self.filter,
-                        Self::tunnel_group(self.state(&tunnel)),
-                    )
-                });
-                if hidden {
-                    let kept = self.selected.take();
+                if self.selected_tunnel().is_none() {
+                    self.selected = None;
                     self.move_selection(0);
-                    self.selected = self.selected.take().or(kept);
                 }
+                self.reveal_tunnel_selection = true;
             }
         }
     }
@@ -1860,7 +1901,7 @@ impl Desktop {
             _ => Group::Off,
         }
     }
-    fn tunnel_lamps(&self, pal: &Pal) -> (Vec<style::Lamp>, usize) {
+    fn tunnel_lamps(&self) -> (Vec<style::Lamp>, usize) {
         let Some(snapshot) = &self.snapshot else {
             return (Vec::new(), 0);
         };
@@ -1871,13 +1912,12 @@ impl Desktop {
             .iter()
             .map(|tunnel| {
                 let state = self.state(tunnel);
-                let (label, color) = state_label(state);
+                let (label, tone) = state_label(state);
                 running += usize::from(state == "running");
                 style::Lamp {
-                    color: tone_of(pal, color),
-                    filled: !matches!(state, "stopped" | "idle"),
-                    blink: matches!(state, "waiting" | "connecting" | "reconnecting"),
-                    selected: self.selected.as_ref() == Some(&tunnel.id),
+                    tone,
+                    selected: self.selected.as_ref() == Some(&tunnel.id)
+                        && self.tunnel_in_filter(tunnel),
                     name: format!("{}: {label}", tunnel.name),
                     group: Self::tunnel_group(state),
                 }
@@ -1886,11 +1926,13 @@ impl Desktop {
         (lamps, running)
     }
     fn tunnel_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Pal) {
-        let tunnels = self
+        let mut tunnels = self
             .snapshot
             .as_ref()
             .map(|snapshot| snapshot.config.tunnels.clone())
             .unwrap_or_default();
+        let has_tunnels = !tunnels.is_empty();
+        tunnels.retain(|tunnel| self.tunnel_in_filter(tunnel));
         style::caps(ui, "Мои туннели", pal.dim);
         ui.add_space(6.0);
         egui::ScrollArea::vertical()
@@ -1898,6 +1940,10 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 if tunnels.is_empty() {
+                    if has_tunnels {
+                        ui.label(RichText::new("Нет туннелей в этой группе.").color(pal.dim));
+                        return;
+                    }
                     ui.add_space(16.0);
                     style::mole(ui, 3.0, style::Pose::default(), pal);
                     ui.add_space(8.0);
@@ -1913,15 +1959,8 @@ impl Desktop {
                 for tunnel in &tunnels {
                     let state = self.state(tunnel).to_owned();
                     let selected = self.selected.as_ref() == Some(&tunnel.id);
-                    // The selected row stays while its new state is outside the filter: keys
-                    // act on the selection, which must be a row the list shows.
-                    if !selected
-                        && !in_filter(tunnels.len(), self.filter, Self::tunnel_group(&state))
-                    {
-                        continue;
-                    }
-                    let (label, color) = state_label(&state);
-                    let color = tone_of(pal, color);
+                    let (label, tone) = state_label(&state);
+                    let color = tone_of(pal, tone);
                     let busy = self.busy_tunnels.contains(&tunnel.id);
                     let row = list_row(
                         ui,
@@ -1932,7 +1971,8 @@ impl Desktop {
                         &tunnel.name,
                         &tunnel.route(),
                         label,
-                        color,
+                        tone,
+                        self.anim_ms(),
                         |ui| {
                             ui.add_enabled_ui(!busy, |ui| {
                                 style::lever(
@@ -1953,6 +1993,9 @@ impl Desktop {
                             .inner
                         },
                     );
+                    if selected && std::mem::take(&mut self.reveal_tunnel_selection) {
+                        row.response.scroll_to_me(None);
+                    }
                     if row.lever {
                         self.selected = Some(tunnel.id.clone());
                         self.toggle(ctx, tunnel);
@@ -1969,8 +2012,8 @@ impl Desktop {
     }
     fn detail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tunnel: &Tunnel, pal: &Pal) {
         let state = self.state(tunnel).to_owned();
-        let (label, color) = state_label(&state);
-        let color = tone_of(pal, color);
+        let (label, tone) = state_label(&state);
+        let color = tone_of(pal, tone);
         let runtime = self
             .snapshot
             .as_ref()
@@ -2025,7 +2068,13 @@ impl Desktop {
             })
             .color(pal.dim),
         );
-        ui.label(RichText::new(label).family(style::bold()).color(color));
+        style::status_label(
+            ui,
+            RichText::new(label).family(style::bold()),
+            tone,
+            self.anim_ms(),
+            pal,
+        );
         ui.add_space(6.0);
         let listen = format!(
             "{}:{}",
@@ -2181,7 +2230,7 @@ impl Desktop {
                 self.toggle(ctx, tunnel);
             }
             if ui.add(style::secondary("L Журнал", pal)).clicked() {
-                self.dialog = Some(Dialog::Logs(tunnel.id.clone()));
+                self.dialog = Some(Dialog::Logs(LogTarget::Tunnel(tunnel.id.clone())));
             }
             if ui.add(style::secondary("E Изменить", pal)).clicked() {
                 self.dialog = Some(Dialog::Form(Box::new(TunnelForm::new(Some(
@@ -2222,10 +2271,16 @@ impl Desktop {
                 "unavailable" => pal.error,
                 _ => pal.warn,
             };
-            (crate::udp::state_text(&runtime), color)
+            let text = if runtime.state == "running" {
+                "работает".into()
+            } else {
+                crate::udp::state_text(&runtime)
+            };
+            (text, color)
         };
         let udp_error = &snapshot.udp_error;
         let metrics = snapshot.udp_metrics.get(&tunnel.id);
+        let rates = self.card_rates.tunnel(&tunnel.id);
         let busy = self.pending_operations > 0;
         let clicked = style::group(
             ui,
@@ -2236,32 +2291,37 @@ impl Desktop {
                 if !udp_error.is_empty() {
                     ui.colored_label(pal.error, udp_error);
                 }
-                if let Some(metrics) = metrics {
-                    let lost: u64 = metrics.drops.values().sum::<u64>()
-                        + metrics.relay.drops.values().sum::<u64>();
-                    ui.label(
-                        RichText::new(format!(
-                            "Датаграмм ↑ {} · ↓ {} · потоков {} · потеряно {}",
-                            metrics.sent.datagrams,
-                            metrics.received.datagrams,
-                            metrics.flows_active,
-                            lost
-                        ))
-                        .monospace()
-                        .color(pal.dim),
-                    );
-                    if let (Some(rtt), Some(queue)) =
-                        (metrics.rtt.p95_us, metrics.to_channel_delay.p95_us)
-                    {
-                        ui.label(
-                            RichText::new(format!(
-                                "До сервера p95 {} мс · ожидание в очереди p95 {} мс",
-                                rtt / 1000,
-                                queue / 1000
-                            ))
-                            .monospace()
-                            .color(pal.dim),
+                if runtime.state == "running" {
+                    ui.label(RichText::new(rates.rate_text()).family(style::bold()))
+                        .on_hover_text(
+                            "Скорость UDP этого туннеля. ↑ от приложений, ↓ к приложениям.",
                         );
+                }
+                if let Some(metrics) = metrics {
+                    let totals = card_metrics::Directions {
+                        sent: metrics.sent.bytes,
+                        received: metrics.received.bytes,
+                    };
+                    ui.weak(format!("Объём: {}", totals.volume_text()))
+                        .on_hover_text(
+                            "Объём с запуска UDP-соединения. ↑ от приложений, ↓ к приложениям.",
+                        );
+                    ui.weak(format!(
+                        "UDP: {} активных потоков · ↑ {} · ↓ {} датаграмм",
+                        card_metrics::compact_count(metrics.flows_active),
+                        card_metrics::compact_count(metrics.sent.datagrams),
+                        card_metrics::compact_count(metrics.received.datagrams),
+                    ))
+                    .on_hover_text("Датаграммы за время работы UDP-соединения.");
+                    if let Some(loss) = card_metrics::Loss::tunnel(metrics) {
+                        ui.colored_label(
+                            if loss.warning() { pal.warn } else { pal.dim },
+                            loss.text(),
+                        )
+                        .on_hover_text(loss.details());
+                    }
+                    if let Some((label, detail)) = card_metrics::latency(metrics) {
+                        ui.weak(label).on_hover_text(detail);
                     }
                 }
                 if !consent {
@@ -2297,8 +2357,9 @@ impl Desktop {
     }
     fn dialog_view(&mut self, ctx: &egui::Context) -> Option<KeyTarget> {
         let mut dialog = self.dialog.take()?;
-        let max_height = (ctx.content_rect().height() - 140.0).max(180.0);
-        let width = (ctx.content_rect().width() - 90.0).min(660.0);
+        let window = ctx.content_rect();
+        let max_height = (window.height() - 140.0).max(180.0);
+        let log_size = (window.size() - egui::Vec2::splat(70.0)).max(egui::Vec2::ZERO);
         let mut action = DialogAction::None;
         let pal = style::pal(ctx);
         let strip = match &dialog {
@@ -2306,8 +2367,9 @@ impl Desktop {
             _ => pal.accent,
         };
         let width = match &dialog {
-            Dialog::Help | Dialog::Logs(_) => (ctx.content_rect().width() - 70.0).min(940.0),
-            _ => width,
+            Dialog::Logs(_) => log_size.x,
+            Dialog::Help => (window.width() - 70.0).min(940.0),
+            _ => (window.width() - 90.0).min(660.0),
         };
         let response = style::modal(ctx, "dialog", strip, |ui| {
             ui.set_width(width);
@@ -2329,63 +2391,78 @@ impl Desktop {
                 Dialog::Prompt(prompt) => {
                     action = prompt_view(ui, ctx, prompt, max_height, &pal);
                 }
-                Dialog::Logs(id) => {
-                    let tunnel = self
-                        .snapshot
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.config.tunnels.iter().find(|t| &t.id == id));
+                Dialog::Logs(target) => {
+                    ui.set_height(log_size.y);
+                    let snapshot = self.snapshot.as_ref();
+                    let (name, subtitle) = match target {
+                        LogTarget::Tunnel(id) => {
+                            let name = snapshot
+                                .and_then(|s| s.config.tunnels.iter().find(|t| &t.id == id))
+                                .map_or("туннель", |t| t.name.as_str());
+                            (name, "Последние 300 записей · новые снизу")
+                        }
+                        LogTarget::App(id) => {
+                            let name = snapshot
+                                .and_then(|s| s.apps.iter().find(|rule| &rule.id == id))
+                                .map_or("правило приложения", |rule| {
+                                    rule.name.as_str()
+                                });
+                            (name, "Последние записи · новые снизу")
+                        }
+                    };
                     ui.horizontal_wrapped(|ui| {
-                        ui.heading(format!(
-                            "Журнал · {}",
-                            tunnel.map(|t| t.name.as_str()).unwrap_or("туннель")
-                        ));
-                        ui.label(
-                            RichText::new("Последние 300 записей · новые снизу")
-                                .size(13.0)
-                                .color(pal.dim),
-                        );
+                        ui.heading(format!("Журнал · {name}"));
+                        ui.label(RichText::new(subtitle).size(13.0).color(pal.dim));
                     });
                     ui.add_space(6.0);
-                    style::well(&pal)
-                        .inner_margin(egui::Margin {
-                            left: 22,
-                            right: 12,
-                            top: 10,
-                            bottom: 10,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            egui::ScrollArea::vertical()
-                                .stick_to_bottom(true)
-                                .max_height((max_height - 90.0).max(80.0))
-                                .show(ui, |ui| {
-                                    match self
-                                        .snapshot
-                                        .as_ref()
-                                        .and_then(|snapshot| snapshot.runtimes.get(id))
-                                    {
-                                        Some(runtime) if !runtime.logs.is_empty() => {
-                                            for line in &runtime.logs {
-                                                log_line(ui, line, &pal);
-                                            }
-                                        }
-                                        _ => {
-                                            ui.label(
-                                                RichText::new("Журнал пока пуст.").color(pal.dim),
-                                            );
-                                        }
-                                    }
-                                });
-                        });
-                    ui.add_space(8.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
                         if ui.add(style::primary("Назад", &pal)).clicked() {
                             action = DialogAction::Close;
                         }
+                        ui.add_space(8.0);
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            style::well(&pal)
+                                .inner_margin(egui::Margin {
+                                    left: 22,
+                                    right: 12,
+                                    top: 10,
+                                    bottom: 10,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    egui::ScrollArea::vertical()
+                                        .stick_to_bottom(true)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| match target {
+                                            LogTarget::Tunnel(id) => log_rows(
+                                                ui,
+                                                snapshot
+                                                    .and_then(|s| s.runtimes.get(id))
+                                                    .into_iter()
+                                                    .flat_map(|runtime| &runtime.logs),
+                                                &pal,
+                                            ),
+                                            LogTarget::App(id) => log_rows(
+                                                ui,
+                                                snapshot
+                                                    .and_then(|s| s.app_runtimes.get(id))
+                                                    .into_iter()
+                                                    .flat_map(|runtime| &runtime.logs),
+                                                &pal,
+                                            ),
+                                        });
+                                });
+                        });
                     });
                 }
                 Dialog::Help => {
-                    action = help_view(ui, &self.update_check, max_height, &pal);
+                    action = help_view(
+                        ui,
+                        &self.update_check,
+                        max_height,
+                        &pal,
+                        self.anim_ms().is_some(),
+                    );
                 }
                 Dialog::Splash => {
                     action = self.splash_view(ui, max_height);
@@ -2578,10 +2655,10 @@ impl Desktop {
             .max_height((max_height - 60.0).max(120.0))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    style::mole(
+                    style::animated_mole(
                         ui,
                         if max_height < 450.0 { 5.0 } else { 7.0 },
-                        style::Pose::at(self.anim_ms(), true),
+                        self.anim_ms(),
                         &pal,
                     );
                     ui.add_space(12.0);
@@ -2695,12 +2772,7 @@ impl Desktop {
         };
         let small = max_height < 450.0;
         ui.vertical_centered(|ui| {
-            style::mole(
-                ui,
-                if small { 4.0 } else { 7.0 },
-                style::Pose::at(self.anim_ms(), true),
-                &pal,
-            );
+            style::animated_mole(ui, if small { 4.0 } else { 7.0 }, self.anim_ms(), &pal);
             style::caps(ui, "КРОТ / ВОССТАНОВЛЕНИЕ", pal.dim);
             ui.label(
                 RichText::new(title)
@@ -2720,7 +2792,7 @@ impl Desktop {
             );
         });
         ui.add_space(8.0);
-        let blink_on = self.blink_on();
+        let motion_ms = self.anim_ms();
         egui::ScrollArea::vertical()
             .max_height((max_height - if small { 200.0 } else { 300.0 }).max(70.0))
             .show(ui, |ui| {
@@ -2729,7 +2801,7 @@ impl Desktop {
                     let (label, tone) = if tunnel.enabled {
                         state_label(&state)
                     } else {
-                        ("○ Выключен при запуске", Tone::Dim)
+                        ("Выключен при запуске", Tone::Dim)
                     };
                     let color = tone_of(&pal, tone);
                     let selected = self.selected.as_ref() == Some(&tunnel.id);
@@ -2746,27 +2818,6 @@ impl Desktop {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                let (dot, _) = ui.allocate_exact_size(
-                                    egui::vec2(18.0, 18.0),
-                                    egui::Sense::hover(),
-                                );
-                                let blinking = matches!(
-                                    state.as_str(),
-                                    "connecting" | "reconnecting" | "waiting"
-                                );
-                                let shown = if blinking && !blink_on {
-                                    color.gamma_multiply(0.3)
-                                } else {
-                                    color
-                                };
-                                if tunnel.enabled && !matches!(state.as_str(), "stopped" | "idle") {
-                                    ui.painter().circle_filled(dot.center(), 7.0, shown);
-                                }
-                                ui.painter().circle_stroke(
-                                    dot.center(),
-                                    7.0,
-                                    Stroke::new(2.0_f32, shown),
-                                );
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     ui.label(
@@ -2801,7 +2852,13 @@ impl Desktop {
                                             self.selected = Some(tunnel.id.clone());
                                             action = DialogAction::Resolve(tunnel.id.clone());
                                         }
-                                        ui.label(RichText::new(label).color(color));
+                                        style::status_label(
+                                            ui,
+                                            RichText::new(label),
+                                            tone,
+                                            motion_ms,
+                                            &pal,
+                                        );
                                     },
                                 );
                             });
@@ -3233,11 +3290,11 @@ impl Desktop {
                     });
                 }
                 UpdateStage::Skipping => {
-                    ui.spinner();
+                    style::spinner(ui, self.anim_ms().is_some());
                     ui.label("Запоминаем выбор…");
                 }
                 UpdateStage::Preparing => {
-                    ui.spinner();
+                    style::spinner(ui, self.anim_ms().is_some());
                     ui.label("Скачиваем и проверяем обновление…");
                     ui.label(
                         RichText::new(
@@ -3247,7 +3304,7 @@ impl Desktop {
                     );
                 }
                 UpdateStage::Launching => {
-                    ui.spinner();
+                    style::spinner(ui, self.anim_ms().is_some());
                     ui.label("Запускаем установщик…");
                 }
                 UpdateStage::Failed(error) => {
@@ -3318,7 +3375,6 @@ impl Desktop {
         self.update_view(ctx);
         self.confirm_view(ctx);
         self.poll(ctx);
-        ctx.request_repaint_after(FRAME_TIME);
         key_target
     }
 }
@@ -3405,6 +3461,32 @@ fn in_filter(len: usize, filter: Group, group: Group) -> bool {
     len <= style::LONG_LIST || filter == Group::All || group == filter
 }
 
+/// Moves over matching rows, using a row that changed group only as the starting position.
+fn move_in_filtered_list<'a>(
+    rows: impl Iterator<Item = (&'a str, bool)>,
+    selected: Option<&str>,
+    delta: isize,
+) -> Option<String> {
+    let mut shown = Vec::new();
+    let mut position = None;
+    for (id, visible) in rows {
+        if selected == Some(id) {
+            position = Some((shown.len(), visible));
+        }
+        if visible {
+            shown.push(id);
+        }
+    }
+    let next = match position {
+        Some((index, false)) if delta > 0 => index.saturating_add_signed(delta - 1),
+        Some((index, _)) => index.saturating_add_signed(delta),
+        None => 0,
+    };
+    shown
+        .get(next.min(shown.len().saturating_sub(1)))
+        .map(|id| (*id).to_owned())
+}
+
 fn tone_of(pal: &Pal, tone: Tone) -> Color32 {
     match tone {
         Tone::Ok => pal.ok,
@@ -3419,9 +3501,37 @@ struct Row {
     lever: bool,
 }
 
-/// Temp-data key for the measured width of the header actions.
-fn header_actions_id() -> egui::Id {
-    egui::Id::new("header_actions_width")
+const HEADER_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const HEADER_KEYS: [&str; 4] = ["Q", "?", "S", "N"];
+
+fn header_text_width(ui: &egui::Ui, text: RichText, fallback: egui::TextStyle) -> f32 {
+    egui::WidgetText::from(text)
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            fallback,
+        )
+        .size()
+        .x
+}
+
+fn header_button_width(ui: &egui::Ui, text: RichText) -> f32 {
+    (header_text_width(ui, text, egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.x)
+        .max(ui.spacing().interact_size.x)
+}
+
+fn header_actions_width(ui: &egui::Ui, labels: [&str; 4]) -> f32 {
+    let buttons: f32 = labels
+        .iter()
+        .map(|label| header_button_width(ui, RichText::new(*label)))
+        .sum();
+    let version = header_text_width(
+        ui,
+        RichText::new(HEADER_VERSION).monospace(),
+        egui::TextStyle::Body,
+    );
+    buttons + version + 5.0 * ui.spacing().item_spacing.x
 }
 
 /// A list card: side strip, mode badge, name, route, state and the lever on the right.
@@ -3435,7 +3545,8 @@ fn list_row(
     name: &str,
     detail: &str,
     status: &str,
-    color: Color32,
+    tone: Tone,
+    motion_ms: Option<u128>,
     lever: impl FnOnce(&mut egui::Ui) -> bool,
 ) -> Row {
     let mut lever_clicked = false;
@@ -3468,7 +3579,8 @@ fn list_row(
                 egui::FontId::new(20.0, style::bold()),
                 pal.ink,
             );
-            let text_width = (ui.available_width() - 84.0).max(80.0);
+            let text_width =
+                (ui.available_width() - style::LEVER_WIDTH - ui.spacing().item_spacing.x).max(80.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(text_width, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
@@ -3489,14 +3601,15 @@ fn list_row(
                         )
                         .truncate(),
                     );
-                    ui.add(egui::Label::new(RichText::new(status).size(14.0).color(color)).wrap());
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    style::status_label(ui, RichText::new(status).size(14.0), tone, motion_ms, pal);
                 },
             );
         });
         // Text starts at the top next to the badge; the lever stays centred on the right.
         let content = ui.min_rect();
         let lever_rect = egui::Rect::from_min_max(
-            egui::pos2(content.right() - 84.0, content.top()),
+            egui::pos2(content.right() - style::LEVER_WIDTH, content.top()),
             content.max,
         );
         ui.scope_builder(
@@ -3571,6 +3684,16 @@ fn log_tone(line: &str) -> Option<Tone> {
         Some(Tone::Ok)
     } else {
         None
+    }
+}
+
+fn log_rows<'a>(ui: &mut egui::Ui, lines: impl Iterator<Item = &'a String>, pal: &Pal) {
+    let mut lines = lines.peekable();
+    if lines.peek().is_none() {
+        ui.label(RichText::new("Журнал пока пуст.").color(pal.dim));
+    }
+    for line in lines {
+        log_line(ui, line, pal);
     }
 }
 
@@ -3656,7 +3779,8 @@ fn settings_view(
             });
             ui.add_space(6.0);
             ui.separator();
-            ui.checkbox(&mut settings.motion, "Анимация кротов");
+            ui.checkbox(&mut settings.motion, "Анимация интерфейса");
+            ui.weak("Мигание индикаторов и движение на схеме туннеля.");
             ui.checkbox(&mut settings.splash, "Восстановление туннелей при запуске");
             if let Some(enabled) = &mut settings.autostart {
                 ui.checkbox(enabled, "Запускать КРОТ в фоне после входа в систему");
@@ -3831,7 +3955,7 @@ const HELP_KEYS: [(&str, &str); 10] = [
     ("Space", "Запуск / остановка / отмена подключения"),
     ("Enter", "Открыть запрос ожидающего туннеля"),
     ("N / E", "Создать / изменить"),
-    ("L", "Журнал"),
+    ("L", "Журнал выбранного туннеля или правила"),
     ("Delete", "Удалить"),
     ("S", "Настройки"),
     ("? / F1", "Справка"),
@@ -3850,17 +3974,24 @@ const HELP_MODES: [(&str, &str); 3] = [
     ),
     ("D", "Локальный SOCKS5-прокси → сеть SSH-сервера."),
 ];
-const HELP_NOTES: [&str; 6] = [
+const HELP_NOTES: [&str; 7] = [
     "Приложения: правило направляет трафик выбранного исполняемого файла через туннель типа D. UDP идёт через туннель, если в карточке туннеля включён «UDP через сервер» (на сервер загружается помощник КРОТа); иначе UDP блокируется. QUIC (UDP 443) блокируется, пока в карточке правила не включено его туннелирование. Если туннель не работает, сеть приложения закрыта, пока в правиле не выбрано «Пускать напрямую»: тогда напрямую идёт весь трафик, включая UDP.",
     "Jump-хосты используются по порядку сверху вниз. У каждого собственные параметры входа.",
     "Пароли не сохраняются. Новые и изменённые ключи узлов требуют проверки. «Позже» оставляет запрос на туннеле: откройте его кнопкой «Разобраться». Остальные туннели продолжают работать.",
     "Крестик закрывает диспетчерскую, а КРОТ и туннели продолжают работать в фоне. Открыть окно снова можно через значок в трее или повторным запуском КРОТа. Q или «Выход» открывают меню: оставить туннели в фоне или остановить КРОТа. Включённые туннели восстановятся после нового запуска. Ручная остановка выключает восстановление этого туннеля. Ошибка подключения не сбрасывает выбор.",
     "В настройках можно включить запуск в фоне после входа в систему. Если требуется пароль или проверка узла, туннель ждёт открытия диспетчерской.",
+    "Настройка «Анимация интерфейса» управляет миганием индикаторов и движением на схеме туннеля.",
     "На заставке «В диспетчерскую» и Enter / Esc открывают список, подключение продолжается.",
 ];
 
 /// Help: keys as a table, modes and notes, and the update check.
-fn help_view(ui: &mut egui::Ui, check: &UpdateCheck, max_height: f32, pal: &Pal) -> DialogAction {
+fn help_view(
+    ui: &mut egui::Ui,
+    check: &UpdateCheck,
+    max_height: f32,
+    pal: &Pal,
+    motion: bool,
+) -> DialogAction {
     let mut action = DialogAction::None;
     ui.heading("Справка");
     let keys = |ui: &mut egui::Ui, id: &str, rows: &[(&str, &str)]| {
@@ -3938,7 +4069,7 @@ fn help_view(ui: &mut egui::Ui, check: &UpdateCheck, max_height: f32, pal: &Pal)
             action = DialogAction::CheckUpdates;
         }
         if checking {
-            ui.spinner();
+            style::spinner(ui, motion);
             ui.label("Проверяем обновления…");
         }
         match check {
@@ -4053,7 +4184,7 @@ fn endpoint_view(
                 }
                 _ => {}
             }
-            ui.add_enabled_ui(endpoint.auth == "key", |ui| {
+            if endpoint.auth == "key" {
                 ui.label(
                     RichText::new("Файл приватного ключа")
                         .size(13.0)
@@ -4070,7 +4201,7 @@ fn endpoint_view(
                         );
                     });
                 });
-            });
+            }
         });
     });
     browse
@@ -4092,6 +4223,7 @@ fn form_view(ui: &mut egui::Ui, form: &mut TunnelForm, max_height: f32) -> Dialo
             .id_salt("form_scroll")
             .max_height(content_height)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
                 field(ui, "Название туннеля", &mut form.draft.name);
                 ui.add_space(4.0);
                 ui.label(RichText::new("Тип туннеля").size(13.0).color(pal.dim));
@@ -4145,6 +4277,8 @@ fn form_view(ui: &mut egui::Ui, form: &mut TunnelForm, max_height: f32) -> Dialo
                     let mut jumps_changed = false;
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut form.draft.reconnect, "Восстанавливать после разрыва");
+                        ui.checkbox(&mut form.draft.rotate_session, "Ротация")
+                            .on_hover_text("Переподключать при ухудшении связи или после 12 часов работы");
                         jumps_changed = ui
                             .checkbox(&mut form.draft.jumps_enabled, "Подключаться через jump-хосты")
                             .changed();
@@ -4276,6 +4410,7 @@ mod tests {
             target: "db.internal".into(),
             target_port: 5432,
             reconnect: true,
+            rotate_session: true,
             enabled: true,
             jumps_enabled: false,
             jumps: Vec::new(),
@@ -4331,6 +4466,173 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn status_in_a_narrow_list_uses_a_single_line() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(260.0, 150.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let pal = style::pal(ctx);
+                    list_row(
+                        ui,
+                        &pal,
+                        "rule",
+                        false,
+                        "П",
+                        "Правило",
+                        "Туннель D",
+                        "Остановлено",
+                        Tone::Dim,
+                        None,
+                        |ui| {
+                            style::lever(ui, false, false, pal.dim, &pal, "Включить", false)
+                                .clicked()
+                        },
+                    );
+                });
+            },
+        );
+        let status = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Остановлено" => {
+                    Some(&text.galley)
+                }
+                _ => None,
+            })
+            .expect("list status is present");
+        assert_eq!(status.rows.len(), 1);
+    }
+
+    #[test]
+    fn a_wrapped_field_label_keeps_normal_letter_spacing() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 150.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.columns(4, |columns| {
+                        field(&mut columns[0], "Адрес прослушивания", &mut String::new())
+                    });
+                });
+            },
+        );
+        let label = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Адрес прослушивания" => {
+                    Some(&text.galley)
+                }
+                _ => None,
+            })
+            .expect("form label is present");
+        assert!(label.rows.len() > 1);
+        assert!(!label.job.justify);
+    }
+
+    #[test]
+    fn header_actions_and_tabs_stay_on_one_row_at_supported_widths() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.initialized = true;
+        app.snapshot = Some(snapshot());
+
+        for view in [View::Tunnels, View::Apps] {
+            app.view = view;
+            for (width, compact) in [
+                (700.0, true),
+                (715.0, true),
+                (750.0, true),
+                (1000.0, true),
+                (1280.0, false),
+                (1920.0, false),
+                (700.0, true),
+            ] {
+                render(&mut app, &ctx, [width, 500.0]);
+                let output = render(&mut app, &ctx, [width, 500.0]);
+                let tab = text_rect(&output, "1 Туннели").unwrap();
+                let actions = if compact {
+                    ["N", "S", "?", "Q"]
+                } else {
+                    [
+                        if view == View::Tunnels {
+                            "N Новый туннель"
+                        } else {
+                            "N Новое правило"
+                        },
+                        "S Настройки",
+                        "? Справка",
+                        "Q Выход",
+                    ]
+                };
+                for label in ["2 Приложения", concat!("v", env!("CARGO_PKG_VERSION"))]
+                    .into_iter()
+                    .chain(actions)
+                {
+                    let rect = text_rect(&output, label)
+                        .unwrap_or_else(|| panic!("Missing {label} at {width}"));
+                    assert!(
+                        (rect.center().y - tab.center().y).abs() < 3.0,
+                        "{label} at {width}: {rect:?}"
+                    );
+                    assert!(
+                        rect.left() >= tab.right() && rect.right() <= width - 18.0,
+                        "{label} at {width}: {rect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_header_buttons_open_the_same_actions_by_click() {
+        for (view, key) in [
+            (View::Tunnels, "N"),
+            (View::Apps, "N"),
+            (View::Tunnels, "S"),
+            (View::Tunnels, "?"),
+            (View::Tunnels, "Q"),
+        ] {
+            let ctx = egui::Context::default();
+            configure(&ctx, "dark");
+            let mut app = Desktop::new(None, true);
+            app.initialized = true;
+            app.snapshot = Some(snapshot());
+            app.view = view;
+            render(&mut app, &ctx, [700.0, 500.0]);
+            click_label(&mut app, &ctx, key);
+            assert!(
+                matches!(
+                    (view, key, &app.dialog, &app.confirm),
+                    (View::Tunnels, "N", Some(Dialog::Form(_)), None)
+                        | (View::Apps, "N", Some(Dialog::AppForm(_)), None)
+                        | (_, "S", Some(Dialog::Settings(_)), None)
+                        | (_, "?", Some(Dialog::Help), None)
+                        | (_, "Q", None, Some(Confirm::Exit))
+                ),
+                "Click did not open the action for {key}"
+            );
+        }
+    }
+
     fn input_frame(
         app: &mut Desktop,
         ctx: &egui::Context,
@@ -4390,6 +4692,8 @@ mod tests {
             .find_map(|shape| find(&shape.shape, label))
     }
     fn click_label(app: &mut Desktop, ctx: &egui::Context, label: &str) -> egui::FullOutput {
+        // Seed the previous frame used by egui for pointer hit testing.
+        render(app, ctx, [700.0, 500.0]);
         let output = render(app, ctx, [700.0, 500.0]);
         let pos = text_rect(&output, label)
             .unwrap_or_else(|| panic!("Missing {label}"))
@@ -4702,7 +5006,12 @@ mod tests {
             app.dialog = Some(Dialog::Form(Box::new(form)));
             let _ = render(&mut app, &ctx, [700.0, 900.0]);
             let output = render(&mut app, &ctx, [700.0, 900.0]);
-            let pos = text_rect(&output, "Обзор…").unwrap().center();
+            let browse = text_rect(&output, "Обзор…");
+            if auth != "key" {
+                assert!(browse.is_none(), "Key controls are hidden for {auth}");
+                continue;
+            }
+            let pos = browse.unwrap().center();
             let mut request = None;
             let _ = ctx.run(
                 egui::RawInput {
@@ -5565,8 +5874,62 @@ mod tests {
         }
     }
     #[test]
+    fn visible_route_repaints_without_input_and_ignores_hidden_motion() {
+        let frame = Duration::from_millis(33);
+        let delay = |state: &str, motion, minimized, view| {
+            let ctx = egui::Context::default();
+            configure(&ctx, "dark");
+            let mut app = Desktop::new(None, true);
+            let mut sample = snapshot();
+            sample.config.settings.motion = motion;
+            sample.runtimes.get_mut("native-tunnel").unwrap().state = state.into();
+            app.snapshot = Some(sample);
+            app.selected = Some("native-tunnel".into());
+            app.initialized = true;
+            app.view = view;
+            let mut delay = Duration::MAX;
+            // Discard the initial layout passes before measuring the steady request.
+            for _ in 0..5 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    predicted_dt: 0.0,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .minimized = Some(minimized);
+                let output = ctx.run(input, |ctx| {
+                    app.draw(ctx);
+                });
+                delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            delay
+        };
+        let running = delay("running", true, false, View::Tunnels);
+        assert!(
+            running <= frame,
+            "visible running route requested {running:?}"
+        );
+        for idle in [
+            delay("stopped", true, false, View::Tunnels),
+            delay("running", false, false, View::Tunnels),
+            delay("running", true, true, View::Tunnels),
+            delay("running", true, false, View::Apps),
+        ] {
+            assert!(
+                idle >= Duration::from_millis(180),
+                "idle UI requested {idle:?}"
+            );
+        }
+    }
+
+    #[test]
     fn mole_looks_left_right_centre_and_stays_still_without_motion() {
-        assert_eq!(FRAME_TIME, Duration::from_millis(180));
         let looks: Vec<i8> = [0, 1499, 1500, 3000, 4500]
             .map(|ms| style::Pose::at(Some(ms), false).look)
             .to_vec();
@@ -5651,8 +6014,149 @@ mod tests {
         assert_eq!(changed.answer(), Value::Bool(true));
     }
     #[test]
+    fn default_window_is_widescreen_and_adapts_to_the_monitor() {
+        let viewport = native_options().viewport;
+        assert_eq!(viewport.inner_size, Some(egui::vec2(1280.0, 720.0)));
+        assert_eq!(viewport.min_inner_size, Some(egui::vec2(700.0, 500.0)));
+
+        let frame = egui::vec2(16.0, 40.0);
+        for monitor in [egui::vec2(1366.0, 768.0), egui::vec2(1024.0, 640.0)] {
+            let size = fitted_window_size(monitor, frame).unwrap();
+            assert_eq!(size.x * 9.0, size.y * 16.0);
+            assert!(size.x >= 700.0 && size.y >= 500.0);
+            assert!(size.x + frame.x <= monitor.x);
+            assert!(size.y + frame.y + 40.0 <= monitor.y);
+        }
+        assert_eq!(
+            fitted_window_size(egui::vec2(800.0, 600.0), frame),
+            Some(egui::vec2(784.0, 500.0))
+        );
+        assert_eq!(fitted_window_size(egui::vec2(640.0, 360.0), frame), None);
+    }
+
+    #[test]
+    fn traffic_cards_show_rates_and_keep_udp_diagnostics_in_tooltips() {
+        use crate::{
+            apps::AppRule,
+            metrics::Summary,
+            ssh::UdpRuntime,
+            udp::{
+                consent::{TunnelUdp, server},
+                metrics::Traffic,
+                router::RuleMetrics,
+                transport::TransportMetrics,
+            },
+        };
+
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        let mut current = snapshot();
+        current.config.tunnels[0].kind = "D".into();
+        current.divert_attached = true;
+        current.apps.push(AppRule {
+            id: "native-rule".into(),
+            name: "Правило проверки".into(),
+            tunnel_id: "native-tunnel".into(),
+            enabled: true,
+            ..AppRule::default()
+        });
+        let runtime = current
+            .app_runtimes
+            .entry("native-rule".into())
+            .or_default();
+        runtime.state = "running".into();
+        current.udp.tunnels.insert(
+            "native-tunnel".into(),
+            TunnelUdp {
+                enabled: true,
+                server: server(&current.config.tunnels[0]),
+            },
+        );
+        current.udp_runtimes.insert(
+            "native-tunnel".into(),
+            UdpRuntime {
+                state: "running".into(),
+                level: 1,
+                ..Default::default()
+            },
+        );
+        current
+            .udp_rules
+            .insert("native-rule".into(), RuleMetrics::default());
+        current.udp_metrics.insert(
+            "native-tunnel".into(),
+            TransportMetrics {
+                rtt: Summary {
+                    p50_us: Some(31_000),
+                    p95_us: Some(47_000),
+                    ..Default::default()
+                },
+                to_channel_delay: Summary {
+                    p95_us: Some(900),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let now = Instant::now();
+        app.card_rates
+            .record(&current, now - Duration::from_secs(1));
+        current.app_runtimes.get_mut("native-rule").unwrap().sent = 1024;
+        let udp = current.udp_rules.get_mut("native-rule").unwrap();
+        udp.sent = Traffic {
+            datagrams: 490,
+            bytes: 1024,
+        };
+        udp.received = Traffic {
+            datagrams: 500,
+            bytes: 4096,
+        };
+        udp.drops.insert("overflow".into(), 10);
+        let udp = current.udp_metrics.get_mut("native-tunnel").unwrap();
+        udp.sent = Traffic {
+            datagrams: 2_730_000,
+            bytes: 4096,
+        };
+        udp.received = Traffic {
+            datagrams: 300,
+            bytes: 8192,
+        };
+        app.card_rates.record(&current, now);
+        app.snapshot = Some(current);
+        app.initialized = true;
+        app.selected = Some("native-tunnel".into());
+        app.selected_app = Some("native-rule".into());
+
+        app.view = View::Apps;
+        render(&mut app, &ctx, [1280.0, 1000.0]);
+        let rule = render(&mut app, &ctx, [1280.0, 1000.0]);
+        assert!(text_rect(&rule, "↑ 2,0 КБ/с · ↓ 4,0 КБ/с").is_some());
+        assert!(text_rect(&rule, "Потеряно 1,00 %").is_some());
+        assert!(text_rect(&rule, "Задержка до сервера ≈ 31 мс").is_some());
+        assert!(text_rect(&rule, "Переполнилась очередь — 10").is_none());
+        assert!(text_rect(&rule, "DNS ?").is_some());
+
+        app.view = View::Tunnels;
+        render(&mut app, &ctx, [1280.0, 1000.0]);
+        let tunnel = render(&mut app, &ctx, [1280.0, 1000.0]);
+        assert!(text_rect(&tunnel, "UDP через сервер: работает").is_some());
+        assert!(text_rect(&tunnel, "↑ 4,0 КБ/с · ↓ 8,0 КБ/с").is_some());
+        assert!(
+            text_rect(
+                &tunnel,
+                "UDP: 0 активных потоков · ↑ 2,7 млн · ↓ 300 датаграмм"
+            )
+            .is_some()
+        );
+        assert!(text_rect(&tunnel, "Задержка до сервера ≈ 31 мс").is_some());
+        assert!(text_rect(&tunnel, "UDP через сервер: работает, уровень 1").is_none());
+        assert!(text_rect(&tunnel, "Потеряно 0,00 %").is_none());
+    }
+
+    #[test]
     fn default_window_shows_last_form_row_and_buttons_without_scrolling() {
-        let size = native_options().viewport.inner_size.unwrap();
+        let size = fitted_window_size(egui::vec2(1366.0, 768.0), egui::vec2(16.0, 40.0)).unwrap();
         for editing in [false, true] {
             let ctx = egui::Context::default();
             configure(&ctx, "dark");
@@ -5666,8 +6170,13 @@ mod tests {
                 render(&mut app, &ctx, size.into());
             }
             let output = render(&mut app, &ctx, size.into());
-            for label in ["Подключаться через jump-хосты", "Отмена", "Сохранить"]
-            {
+            for label in [
+                "Восстанавливать после разрыва",
+                "Ротация",
+                "Подключаться через jump-хосты",
+                "Отмена",
+                "Сохранить",
+            ] {
                 let rect = text_rect(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
                 assert!(
                     output.shapes.iter().any(|shape| {
@@ -5680,6 +6189,58 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn journal_fills_the_window_and_resizes_after_opening_with_l() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.snapshot = Some(snapshot());
+        app.selected = Some("native-tunnel".into());
+        app.initialized = true;
+        key_frame(&mut app, &ctx, Key::L);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Logs(LogTarget::Tunnel(ref id))) if id == "native-tunnel"
+        ));
+
+        for size in [
+            [700.0, 500.0],
+            [1920.0, 1080.0],
+            [840.0, 960.0],
+            [700.0, 500.0],
+        ] {
+            for log in [vec![], vec!["Длинная запись журнала ".repeat(200)]] {
+                app.snapshot
+                    .as_mut()
+                    .unwrap()
+                    .runtimes
+                    .get_mut("native-tunnel")
+                    .unwrap()
+                    .logs = log.into();
+                render(&mut app, &ctx, size);
+                let output = render(&mut app, &ctx, size);
+                let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+                let dialog = egui::AreaState::load(&ctx, egui::Id::new("dialog"))
+                    .unwrap()
+                    .rect();
+                assert!(
+                    window.contains_rect(dialog),
+                    "{dialog:?} does not fit {size:?}"
+                );
+                assert!(
+                    window.width() - dialog.width() < 60.0,
+                    "{dialog:?} at {size:?}"
+                );
+                assert!(
+                    window.height() - dialog.height() < 60.0,
+                    "{dialog:?} at {size:?}"
+                );
+                let back = text_rect(&output, "Назад").expect("The close button stays visible");
+                assert!(window.contains_rect(back));
+            }
+        }
+    }
+
     #[test]
     fn native_views_render_headlessly_at_minimum_window_size() {
         let ctx = egui::Context::default();
@@ -5706,7 +6267,7 @@ mod tests {
                     "request",
                     "hostchanged",
                 ))))),
-                Some(Dialog::Logs("native-tunnel".into())),
+                Some(Dialog::Logs(LogTarget::Tunnel("native-tunnel".into()))),
                 Some(Dialog::Help),
                 Some(Dialog::About),
                 Some(Dialog::Splash),
@@ -5750,7 +6311,7 @@ mod tests {
         configure(&ctx, "dark");
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             ctx.fonts_mut(|fonts| {
-                let text = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя_()[]/#\\.<>-↟◷◌○●◐!→←↑↓«»·…—×┌─┐│└┬┘";
+                let text = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя_()[]/#\\.<>-●◐!→←↑↓«»·…—×┌─┐│└┬┘";
                 for font in [
                     egui::FontId::monospace(14.0),
                     egui::FontId::proportional(15.0),
@@ -6212,6 +6773,95 @@ mod tests {
         )]);
         snapshot
     }
+
+    #[test]
+    fn application_card_does_not_inherit_the_tunnel_scroll_position() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.snapshot = Some(app_snapshot("running"));
+        app.selected = Some("socks".into());
+        app.selected_app = Some("rule".into());
+        app.initialized = true;
+        let size = [700.0, 500.0];
+        let tunnel_heading = "На участке · режим D";
+        let rule_heading = "На участке · правило";
+
+        app.view = View::Apps;
+        render(&mut app, &ctx, size);
+        let applications = render(&mut app, &ctx, size);
+        let top = text_rect(&applications, rule_heading)
+            .expect("application heading")
+            .top();
+
+        app.view = View::Tunnels;
+        render(&mut app, &ctx, size);
+        let tunnels = render(&mut app, &ctx, size);
+        let before = text_rect(&tunnels, tunnel_heading)
+            .expect("tunnel heading")
+            .top();
+        let mut scrolled = tunnels;
+        for _ in 0..6 {
+            scrolled = input_frame(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(570.0, 330.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -180.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+        }
+        assert!(text_rect(&scrolled, tunnel_heading).is_none_or(|rect| rect.top() < before));
+        let applications = key_frame(&mut app, &ctx, Key::Num2);
+        let actual = text_rect(&applications, rule_heading)
+            .expect("application heading after switching")
+            .top();
+        assert!(
+            (actual - top).abs() <= 1.0,
+            "application heading moved from {top} to {actual}"
+        );
+    }
+
+    #[test]
+    fn app_rule_journal_opens_from_l_and_the_card_button() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.snapshot = Some(app_snapshot("running"));
+        app.selected = Some("native-tunnel".into());
+        app.initialized = true;
+        app.view = View::Apps;
+
+        key_frame(&mut app, &ctx, Key::L);
+        assert!(app.dialog.is_none());
+        app.selected_app = Some("rule".into());
+
+        let card = render(&mut app, &ctx, [1000.0, 900.0]);
+        assert!(text_rect(&card, "10:02:11 Правило включено").is_none());
+        render(&mut app, &ctx, [700.0, 500.0]);
+        click_label(&mut app, &ctx, "L Журнал");
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Logs(LogTarget::App(ref id))) if id == "rule"
+        ));
+        let journal = render(&mut app, &ctx, [700.0, 500.0]);
+        assert!(text_rect(&journal, "Журнал · браузер").is_some());
+        assert!(text_rect(&journal, "10:02:11 Правило включено").is_some());
+
+        key_frame(&mut app, &ctx, Key::Escape);
+        assert!(app.dialog.is_none());
+        key_frame(&mut app, &ctx, Key::L);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Logs(LogTarget::App(ref id))) if id == "rule"
+        ));
+    }
+
     #[test]
     fn apps_tab_renders_every_state_and_its_form_at_minimum_window_size() {
         let ctx = egui::Context::default();
@@ -6220,10 +6870,10 @@ mod tests {
         app.initialized = true;
         app.view = View::Apps;
         for (state, label) in [
-            ("running", "↟ Работает"),
-            ("stopped", "○ Остановлено"),
-            ("orphan", "! Туннель удалён"),
-            ("unavailable", "◌ Перехват недоступен"),
+            ("running", "Работает"),
+            ("stopped", "Остановлено"),
+            ("orphan", "Туннель удалён"),
+            ("unavailable", "Перехват недоступен"),
         ] {
             let mut snapshot = app_snapshot(state);
             if state == "unavailable" {
@@ -6287,6 +6937,141 @@ mod tests {
             .insert("t11".into(), pending("t11", "p11", "password"));
         snapshot
     }
+    fn lists_with_filterable_rows() -> Snapshot {
+        let mut snapshot = long_list();
+        snapshot.apps = (0..10)
+            .map(|index| crate::apps::AppRule {
+                id: format!("a{index}"),
+                name: format!("правило {index}"),
+                tunnel_id: "t0".into(),
+                enabled: index < 4,
+                ..Default::default()
+            })
+            .collect();
+        snapshot.app_runtimes = (0..10)
+            .map(|index| {
+                (
+                    format!("a{index}"),
+                    crate::apps::AppRuntime {
+                        state: if index < 2 { "running" } else { "unavailable" }.into(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        snapshot
+    }
+
+    #[test]
+    fn empty_filters_hide_previous_selection_across_polls_and_tabs() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.initialized = true;
+        let mut snapshot = lists_with_filterable_rows();
+        snapshot.config.tunnels.truncate(10);
+        snapshot.runtimes.clear();
+        snapshot.prompts.clear();
+        snapshot
+            .apps
+            .iter_mut()
+            .for_each(|rule| rule.enabled = false);
+        snapshot
+            .app_runtimes
+            .values_mut()
+            .for_each(|runtime| runtime.state = "unavailable".into());
+        app.snapshot = Some(snapshot.clone());
+        app.selected = Some("t4".into());
+        app.selected_app = Some("a4".into());
+
+        let output = click_label(&mut app, &ctx, "Работают · 0");
+        assert!(text_rect(&output, "туннель 4").is_none());
+        assert!(text_rect(&output, "Нет туннелей в этой группе.").is_some());
+        assert!(app.selected_tunnel().is_none());
+        app.tx
+            .send(Event::Snapshot(Ok(Box::new(snapshot.clone()))))
+            .unwrap();
+        key_frame(&mut app, &ctx, Key::ArrowDown);
+        key_frame(&mut app, &ctx, Key::Delete);
+        assert!(
+            app.confirm.is_none(),
+            "Клавиши не действуют на скрытый туннель"
+        );
+
+        key_frame(&mut app, &ctx, Key::Num2);
+        let output = click_label(&mut app, &ctx, "Без туннеля · 0");
+        assert!(text_rect(&output, "правило 4").is_none());
+        assert!(text_rect(&output, "Нет правил в этой группе.").is_some());
+        assert!(app.selected_app().is_none());
+        app.tx
+            .send(Event::Snapshot(Ok(Box::new(snapshot))))
+            .unwrap();
+        key_frame(&mut app, &ctx, Key::ArrowUp);
+        key_frame(&mut app, &ctx, Key::Delete);
+        assert!(
+            app.confirm.is_none(),
+            "Клавиши не действуют на скрытое правило"
+        );
+        assert_eq!(
+            (app.filter, app.app_filter),
+            (Group::Live, Group::Attention)
+        );
+
+        key_frame(&mut app, &ctx, Key::Num1);
+        click_label(&mut app, &ctx, "Выключены · 10");
+        assert_eq!(app.selected.as_deref(), Some("t0"));
+        key_frame(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(app.selected.as_deref(), Some("t1"));
+        assert_eq!(app.app_filter, Group::Attention);
+    }
+
+    #[test]
+    fn filtered_row_counts_match_the_buttons_on_both_tabs() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.initialized = true;
+        app.snapshot = Some(lists_with_filterable_rows());
+        app.deferred.insert("p11".into());
+        app.selected = Some("t4".into());
+        app.selected_app = Some("a4".into());
+
+        for (button, expected) in [
+            ("Работают · 6", &[0, 2, 4, 6, 8, 10][..]),
+            ("Ждут · 1", &[11][..]),
+            ("Выключены · 5", &[1, 3, 5, 7, 9][..]),
+            ("Все · 12", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..]),
+        ] {
+            click_label(&mut app, &ctx, button);
+            let output = render(&mut app, &ctx, [1000.0, 1500.0]);
+            for index in 0..12 {
+                assert_eq!(
+                    text_rect(&output, &format!("туннель {index}")).is_some(),
+                    expected.contains(&index),
+                    "{button}, туннель {index}",
+                );
+            }
+        }
+
+        key_frame(&mut app, &ctx, Key::Num2);
+        for (button, expected) in [
+            ("Через туннель · 2", &[0, 1][..]),
+            ("Без туннеля · 2", &[2, 3][..]),
+            ("Выключены · 6", &[4, 5, 6, 7, 8, 9][..]),
+            ("Все · 10", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..]),
+        ] {
+            click_label(&mut app, &ctx, button);
+            let output = render(&mut app, &ctx, [1000.0, 1500.0]);
+            for index in 0..10 {
+                assert_eq!(
+                    text_rect(&output, &format!("правило {index}")).is_some(),
+                    expected.contains(&index),
+                    "{button}, правило {index}",
+                );
+            }
+        }
+    }
+
     #[test]
     fn arrows_and_filter_change_never_select_a_hidden_tunnel() {
         let ctx = egui::Context::default();
@@ -6324,14 +7109,17 @@ mod tests {
         app.filter = Group::Live;
         app.selected = Some("t4".into());
         let shows = |output: &egui::FullOutput, label: &str| text_rect(output, label).is_some();
-        // The selected tunnel stops: it is outside the «Работают» filter now, but its row
-        // and the selection stay, so keys act neither on a hidden row nor on another one.
+        // When the selected tunnel stops, only its position survives for arrow navigation.
+        // Its row, detail card and shortcuts are hidden by the active filter.
         let mut next = long_list();
         next.runtimes.get_mut("t4").unwrap().state = "stopped".into();
         app.tx.send(Event::Snapshot(Ok(Box::new(next)))).unwrap();
         app.drain(&ctx);
         assert_eq!(app.selected.as_deref(), Some("t4"));
-        assert!(shows(&render(&mut app, &ctx, [900.0, 700.0]), "туннель 4"));
+        assert!(app.selected_tunnel().is_none());
+        assert!(!shows(&render(&mut app, &ctx, [900.0, 700.0]), "туннель 4"));
+        key_frame(&mut app, &ctx, Key::Delete);
+        assert!(app.confirm.is_none());
         // Its neighbours are the rows of the filter; once left, the row is gone.
         app.move_selection(1);
         assert_eq!(app.selected.as_deref(), Some("t6"));
@@ -6345,13 +7133,35 @@ mod tests {
         configure(&ctx, "dark");
         let mut app = Desktop::new(None, true);
         app.initialized = true;
-        let mut snapshot = long_list();
+        let mut snapshot = lists_with_filterable_rows();
         snapshot.runtimes.get_mut("t1").unwrap().state = "error".into();
         app.snapshot = Some(snapshot);
         app.deferred.insert("p11".into());
-        let output = render(&mut app, &ctx, [1000.0, 800.0]);
-        assert!(text_rect(&output, "! Ждут участия: 2").is_some());
-        assert!(text_rect(&output, "Ждут · 2").is_some());
+
+        for (view, total, waiting, filter) in [
+            (
+                View::Tunnels,
+                "РАБОТАЮТ 6 ИЗ 12",
+                "Ждут участия: 2",
+                "Ждут · 2",
+            ),
+            (
+                View::Apps,
+                "ЧЕРЕЗ ТУННЕЛЬ 2 ИЗ 10",
+                "Без туннеля: 2",
+                "Без туннеля · 2",
+            ),
+        ] {
+            app.view = view;
+            for size in [[700.0, 500.0], [1000.0, 800.0], [1280.0, 720.0]] {
+                let output = render(&mut app, &ctx, size);
+                let total = text_rect(&output, total).expect("Summary total is visible");
+                let count = text_rect(&output, waiting).expect("Summary count is visible");
+                assert!(count.left() >= total.right() && count.right() <= size[0] - 20.0);
+                assert!(total.y_range().contains(count.center().y));
+                assert!(text_rect(&output, filter).is_some());
+            }
+        }
     }
     #[test]
     fn switched_on_rule_without_interception_is_without_tunnel() {
@@ -6396,9 +7206,7 @@ mod tests {
         configure(&ctx, "dark");
         let lamps: Vec<style::Lamp> = (0..300)
             .map(|index| style::Lamp {
-                color: Color32::GREEN,
-                filled: true,
-                blink: false,
+                tone: Tone::Ok,
                 selected: false,
                 name: format!("{index}"),
                 group: Group::Live,
@@ -6406,14 +7214,14 @@ mod tests {
             .collect();
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                style::lamps(ui, &lamps, true, &style::pal(ctx));
+                style::lamps(ui, &lamps, None, &style::pal(ctx));
             });
         });
         let bar = output
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(rect) if rect.fill == Color32::GREEN => Some(rect.rect),
+                egui::Shape::Rect(rect) if rect.fill == GREEN => Some(rect.rect),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -6487,11 +7295,12 @@ mod tests {
         snapshot
             .udp_helper
             .insert("rule".into(), Default::default());
+        snapshot.udp_rules.insert("rule".into(), Default::default());
         app.snapshot = Some(snapshot.clone());
         // The first frame at a new size still applies the offset scrolled in the small window.
         render(&mut app, &ctx, [1000.0, 720.0]);
         let output = render(&mut app, &ctx, [1000.0, 720.0]);
-        assert!(text_rect(&output, "UDP через сервер: работает, уровень 1").is_some());
+        assert!(text_rect(&output, "UDP через сервер: работает").is_some());
         assert!(text_rect(&output, "Выключить UDP").is_some());
 
         app.view = View::Apps;
@@ -6499,15 +7308,9 @@ mod tests {
         // A tall window shows the whole card; smaller ones scroll to it.
         let output = render(&mut app, &ctx, [1000.0, 1200.0]);
         assert!(text_rect(&output, "Туннелировать QUIC (UDP 443)").is_some());
-        assert!(
-            text_rect(
-                &output,
-                "Трафик: TCP и UDP через туннель; QUIC (UDP 443) блокируется, браузер переходит на TCP"
-            )
-            .is_some()
-        );
-        // The numbers line follows the helper's report.
-        assert!(text_rect(&output, "UDP: ↑ 0 · ↓ 0 датаграмм · потоков 0").is_some());
+        assert!(text_rect(&output, "UDP через туннель, QUIC блокируется").is_some());
+        // The numbers line follows the UDP counters for this rule.
+        assert!(text_rect(&output, "UDP: 0 активных потоков · ↑ 0 · ↓ 0 датаграмм").is_some());
         // A stopped rule or a missing helper does not claim tunnelling, relay or not.
         for state in ["stopped", "elevation"] {
             let mut stopped = snapshot.clone();
@@ -6515,31 +7318,15 @@ mod tests {
             app.snapshot = Some(stopped);
             let output = render(&mut app, &ctx, [1000.0, 1200.0]);
             assert!(
-                text_rect(
-                    &output,
-                    "Трафик: правило сейчас не перехватывает приложение"
-                )
-                .is_some(),
+                text_rect(&output, "Перехват UDP сейчас выключен").is_some(),
                 "{state}"
             );
-            assert!(
-                text_rect(
-                    &output,
-                    "Трафик: TCP и UDP через туннель; QUIC (UDP 443) блокируется, браузер переходит на TCP"
-                )
-                .is_none()
-            );
+            assert!(text_rect(&output, "UDP через туннель, QUIC блокируется").is_none());
         }
         snapshot.udp_runtimes.clear();
         app.snapshot = Some(snapshot);
         let output = render(&mut app, &ctx, [1000.0, 1200.0]);
-        assert!(
-            text_rect(
-                &output,
-                "Трафик: только TCP; UDP через сервер ещё не работает, поэтому UDP блокируется"
-            )
-            .is_some()
-        );
+        assert!(text_rect(&output, "UDP блокируется до запуска помощника relay").is_some());
     }
     #[test]
     fn apps_tab_without_socks_tunnels_offers_one_and_keys_follow_the_active_tab() {
