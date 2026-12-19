@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -349,6 +350,41 @@ def upgrade_running(log, upgrade, config, directory=INSTALL):
             background.wait(timeout=EXIT_TIMEOUT)
 
 
+def check_package_update(work, config, args):
+    import nt
+    import winreg
+
+    step('upgrade through the installed КРОТ update helper')
+    msiexec(work / 'install-helper.log', '/i', str(args.package.resolve()))
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\KROT') as key:
+            directory = Path(winreg.QueryValueEx(key, 'InstallDir')[0])
+        with tempfile.TemporaryDirectory(prefix='.krot-update-') as folder:
+            staging = Path(folder)
+            helper = staging / 'installer.exe'
+            package = staging / f'krot-{args.upgrade_version}-windows-x64.msi'
+            shutil.copyfile(directory / 'krot.exe', helper)
+            shutil.copyfile(args.upgrade, package)
+            plan = staging / 'package.json'
+            plan.write_text(json.dumps({
+                'version': args.upgrade_version, 'config': str(config), 'directory': str(directory),
+                'name': package.name, 'hash': sha256(package), 'size': package.stat().st_size,
+            }), encoding='utf-8')
+            # Keep the Windows verbatim prefix, as Rust canonicalize does. Success also
+            # means the helper spawned the installed КРОТ again after msiexec returned.
+            subprocess.run([helper, 'apply-package', nt._getfinalpathname(str(plan))],
+                           stdin=subprocess.DEVNULL, check=True, timeout=MSI_TIMEOUT)
+        check_installed(args.upgrade_version)
+        cli(config, 'check')
+    finally:
+        entries = uninstall_entries()
+        if entries:
+            installed = args.upgrade if entries[0]['DisplayVersion'] == args.upgrade_version else args.package
+            msiexec(work / 'remove-helper.log', '/x', str(installed.resolve()))
+    assert not INSTALL.exists(), list(INSTALL.rglob('*'))
+    assert not uninstall_entries(), 'the Installed apps entry remains'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--package', type=Path, required=True)
@@ -438,6 +474,7 @@ def main():
     assert (INSTALL / 'krot.exe').is_file(), INSTALL
     msiexec(work / 'remove-relocated.log', '/x', str(args.upgrade.resolve()))
     assert not INSTALL.exists(), list(INSTALL.rglob('*'))
+    check_package_update(work, config, args)
     step('done')
 
 
