@@ -633,21 +633,27 @@ fn spawn_fresh_executable(command: &mut Command) -> std::io::Result<std::process
         }
     }
 }
-pub fn launch_installer(prepared: PreparedUpdate) -> Result<()> {
+fn installer_command(prepared: &PreparedUpdate) -> Result<Command> {
     let (command, manifest) = if prepared.package {
         ("apply-package", "package.json")
     } else {
         ("apply-update", "manifest.json")
     };
-    spawn_fresh_executable(
-        Command::new(prepared.staging.path().join(helper_name()))
-            .arg(command)
-            .arg(prepared.staging.path().join(manifest))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null()),
-    )
-    .context("Не удалось запустить установщик обновления.")?;
+    // Match the helper's canonical current_exe even when Windows temp_dir lacks the \\?\ prefix.
+    let staging = prepared.staging.path().canonicalize()?;
+    let mut installer = Command::new(staging.join(helper_name()));
+    installer
+        .arg(command)
+        .arg(staging.join(manifest))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(installer)
+}
+pub fn launch_installer(prepared: PreparedUpdate) -> Result<()> {
+    let mut installer = installer_command(&prepared)?;
+    spawn_fresh_executable(&mut installer)
+        .context("Не удалось запустить установщик обновления.")?;
     let _ = prepared.staging.keep();
     Ok(())
 }
@@ -1195,6 +1201,30 @@ fn validate_package(path: &Path, helper: &Path) -> Result<(PathBuf, PackageManif
     );
     Ok((staging, manifest))
 }
+/// msiexec rejects the verbatim prefix returned by Windows canonicalize (error 1619).
+#[cfg(windows)]
+fn msiexec_path(package: &Path) -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+
+    let mut parts = package.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        bail!("Нет префикса пути установщика.");
+    };
+    let mut path = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut unc = OsString::from(r"\\");
+            unc.push(server);
+            unc.push(r"\");
+            unc.push(share);
+            unc
+        }
+        _ => bail!("Неподдерживаемый путь установщика."),
+    };
+    path.push(parts.as_path());
+    Ok(PathBuf::from(path))
+}
 /// Runs the release's Windows Installer package and waits for it. The package is held open
 /// against changes from the check of its SHA-256 until Windows Installer has read it.
 #[cfg(windows)]
@@ -1211,10 +1241,15 @@ fn install_package(package: &Path, manifest: &PackageManifest) -> Result<()> {
         size == manifest.size && hash == manifest.hash,
         "Проверка SHA-256 установщика не пройдена; обновление отменено."
     );
+    let path = msiexec_path(package)?;
+    ensure!(
+        path.is_absolute() && path.canonicalize()? == package,
+        "Путь для Windows Installer не совпадает с путём проверенного пакета."
+    );
     // Windows Installer asks for administrator rights itself and shows the package's name.
     let status = Command::new(crate::service::system_program("msiexec.exe"))
         .arg("/i")
-        .arg(package)
+        .arg(path)
         .args(["/passive", "/norestart"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1298,6 +1333,69 @@ pub async fn apply_package(manifest: &Path) -> Result<()> {
 #[cfg(test)]
 mod install_tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn msiexec_uses_ordinary_drive_and_unc_paths() {
+        for (verbatim, ordinary) in [
+            (r"\\?\C:\Новая папка\КРОТ.msi", r"C:\Новая папка\КРОТ.msi"),
+            (r"\\?\UNC\сервер\файлы\КРОТ.msi", r"\\сервер\файлы\КРОТ.msi"),
+        ] {
+            assert_eq!(
+                msiexec_path(Path::new(verbatim)).unwrap(),
+                Path::new(ordinary)
+            );
+        }
+    }
+    fn prepared_package() -> PreparedUpdate {
+        let staging = tempfile::Builder::new()
+            .prefix(".krot-update-")
+            .tempdir()
+            .unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        fs::write(staging.path().join(helper_name()), b"helper").unwrap();
+        atomic_json(
+            &staging.path().join("package.json"),
+            &PackageManifest {
+                version: version.into(),
+                config: staging.path().join("config.json"),
+                directory: staging.path().join("KROT"),
+                name: package_name(version),
+                hash: hex::encode(Sha256::digest(b"msi")),
+                size: 3,
+            },
+            None,
+        )
+        .unwrap();
+        PreparedUpdate {
+            staging,
+            package: true,
+        }
+    }
+    #[test]
+    fn package_command_passes_a_valid_plan_from_the_temp_directory() {
+        let prepared = prepared_package();
+        let command = installer_command(&prepared).unwrap();
+        let helper = Path::new(command.get_program()).canonicalize().unwrap();
+        let mut args = command.get_args();
+        assert_eq!(args.next().unwrap(), "apply-package");
+        let path = Path::new(args.next().unwrap());
+        let (staging, _) = validate_package(path, &helper).unwrap();
+        assert_eq!(staging, prepared.staging.path().canonicalize().unwrap());
+    }
+    #[test]
+    fn package_plan_rejects_a_helper_from_another_update() {
+        let prepared = prepared_package();
+        let other = prepared_package();
+        let command = installer_command(&prepared).unwrap();
+        let path = Path::new(command.get_args().nth(1).unwrap());
+        let helper = other
+            .staging
+            .path()
+            .join(helper_name())
+            .canonicalize()
+            .unwrap();
+        assert!(validate_package(path, &helper).is_err());
+    }
     pub(super) fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let stage = dir.path().canonicalize().unwrap().join(".krot-update-test");
