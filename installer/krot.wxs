@@ -151,6 +151,54 @@
                       Condition="NOT REMOVE=&quot;ALL&quot;" />
     </InstallExecuteSequence>
 
+    <!-- ExitDialog shows OptionalText only for a new product code. A major upgrade
+         also has a new product code, so distinguish it after FindRelatedProducts. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+              Value="КРОТ $(var.Version) установлен. Откройте КРОТ в меню «Пуск»." />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT" Action="ManualUpgradeResult"
+                 After="FindRelatedProducts" Sequence="ui"
+                 Condition="WIX_UPGRADE_DETECTED AND NOT Installed AND KROT_UPDATE_FROM_APP &lt;&gt; &quot;1&quot;"
+                 Value="КРОТ обновлён до версии $(var.Version). Откройте КРОТ в меню «Пуск»." />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT" Action="AppUpgradeResult"
+                 After="FindRelatedProducts" Sequence="ui"
+                 Condition="WIX_UPGRADE_DETECTED AND NOT Installed AND KROT_UPDATE_FROM_APP = &quot;1&quot;"
+                 Value="КРОТ обновлён до версии $(var.Version). Нажмите «Готово», чтобы запустить КРОТ." />
+
+    <!-- WixUI_Minimal without a license page. -->
+    <UI Id="KrotUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="!(loc.Advanced_Font_FaceName)" Size="!(loc.Advanced_Font_Normal_Size)" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="!(loc.Advanced_Font_FaceName)" Size="!(loc.Advanced_Font_Bigger_Size)" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="!(loc.Advanced_Font_FaceName)" Size="!(loc.Advanced_Font_Title_Size)" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="WelcomeDlg" />
+      <!-- An upgrade accepted in КРОТ goes straight to progress. Keep the final dialogs. -->
+      <InstallUISequence>
+        <Show Dialog="override WelcomeDlg" Before="ProgressDlg"
+              Condition="(NOT Installed OR PATCH) AND NOT (WIX_UPGRADE_DETECTED AND KROT_UPDATE_FROM_APP = &quot;1&quot;)" />
+      </InstallUISequence>
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="1"
+               Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2"
+               Condition="Installed" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+    </UI>
+    <UIRef Id="WixUI_Common" />
+
     <Feature Id="Main" Title="КРОТ" Level="1">
       <ComponentGroupRef Id="Program" />
       <ComponentRef Id="StartMenu" />
