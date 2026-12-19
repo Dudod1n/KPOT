@@ -102,6 +102,91 @@ def msiexec(log, *arguments, install_folder=None):
         raise AssertionError(f'msiexec {" ".join(arguments)} exited with {result.returncode}')
 
 
+def wizard(package, expected, log):
+    """Drive the full Russian MSI UI on a disposable Windows runner, without changing focus."""
+    try:
+        process = subprocess.Popen(['msiexec', '/i', str(package), '/norestart', '/l*v!', str(log)])
+        drive_wizard(process, expected)
+    except Exception:
+        print_msi_log(log)
+        raise
+
+
+def drive_wizard(process, expected, *, from_app=False):
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    user = c.WinDLL('user32', use_last_error=True)
+    callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    user.EnumWindows.argtypes = [callback, w.LPARAM]
+    user.EnumChildWindows.argtypes = [w.HWND, callback, w.LPARAM]
+    user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
+    user.SendMessageTimeoutW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPWSTR, w.UINT, w.UINT,
+                                         c.POINTER(c.c_size_t)]
+    user.IsWindowVisible.argtypes = [w.HWND]
+    user.IsWindowEnabled.argtypes = [w.HWND]
+    user.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+
+    step(f'check the wizard result: {expected}')
+    controls = {}
+    installer_pid = process.pid
+
+    @callback
+    def child(hwnd, _):
+        if user.IsWindowVisible(hwnd):
+            # WM_GETTEXT reads controls owned by msiexec. Bound each call if its UI is busy.
+            text = c.create_unicode_buffer(512)
+            length = c.c_size_t()
+            if user.SendMessageTimeoutW(hwnd, 0x000D, len(text), text, 2, 500, c.byref(length)) and length.value:
+                controls[text.value.replace('&', '').strip()] = hwnd
+        return True
+
+    @callback
+    def window(hwnd, _):
+        pid = w.DWORD()
+        user.GetWindowThreadProcessId(hwnd, c.byref(pid))
+        if pid.value == installer_pid and user.IsWindowVisible(hwnd):
+            user.EnumChildWindows(hwnd, child, 0)
+        return True
+
+    try:
+        deadline = time.monotonic() + MSI_TIMEOUT
+        if from_app:
+            # Only interact with the msiexec child of this test's installer.exe.
+            query = (f'Get-CimInstance Win32_Process -Filter "ParentProcessId={process.pid} '
+                     "AND Name='msiexec.exe'\" | Select-Object -ExpandProperty ProcessId | ConvertTo-Json")
+            installer_pid = powershell(query)
+            while not installer_pid:
+                assert process.poll() is None, f'helper exited early: {process.returncode}'
+                assert time.monotonic() < deadline, 'the helper did not launch msiexec'
+                time.sleep(0.5)
+                installer_pid = powershell(query)
+        for button in (['Готово'] if from_app else ['Далее', 'Установить', 'Готово']):
+            while True:
+                assert process.poll() is None, f'wizard exited before {button}: {process.returncode}'
+                controls.clear()
+                user.EnumWindows(window, 0)
+                if from_app:
+                    # WiX also shows a disabled Next button while preparing and installing.
+                    for label in ('Далее', 'Установить'):
+                        if label in controls and user.IsWindowEnabled(controls[label]):
+                            raise AssertionError(f'unexpected second confirmation: {label}')
+                handle = controls.get(button)
+                if handle and user.IsWindowEnabled(handle):
+                    if button == 'Готово':
+                        assert any(expected in label for label in controls), list(controls)
+                    if not user.PostMessageW(handle, 0x00F5, 0, 0):  # BM_CLICK
+                        raise c.WinError(c.get_last_error())
+                    break
+                assert time.monotonic() < deadline, f'waiting for {button}: {list(controls)}'
+                time.sleep(0.25)
+        assert process.wait(timeout=COMMAND_TIMEOUT) == 0, process.returncode
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=EXIT_TIMEOUT)
+
+
 def check_install_sequence(package):
     step(f'check action sequence in {package.name}')
     rows = powershell(
@@ -312,8 +397,10 @@ def check_package_update(work, config, args):
             }), encoding='utf-8')
             # Keep the Windows verbatim prefix, as Rust canonicalize does. Success also
             # means the helper spawned the installed КРОТ again after msiexec returned.
-            subprocess.run([helper, 'apply-package', nt._getfinalpathname(str(plan))],
-                           stdin=subprocess.DEVNULL, check=True, timeout=MSI_TIMEOUT)
+            process = subprocess.Popen([helper, 'apply-package', nt._getfinalpathname(str(plan))],
+                                       stdin=subprocess.DEVNULL)
+            drive_wizard(process, f'КРОТ обновлён до версии {args.upgrade_version}. '
+                         'Нажмите «Готово», чтобы запустить КРОТ.', from_app=True)
         check_installed(args.upgrade_version)
         cli(config, 'check')
     finally:
@@ -344,6 +431,12 @@ def main():
     installed = str(INSTALL / 'krot.exe')
     own_task = task_name('krot-0123456789abcdef', installed)
     foreign_task = task_name('krot-0123456789abcdef', r'C:\Portable\KROT\krot.exe')
+
+    wizard(args.package.resolve(), f'КРОТ {args.version} установлен.', work / 'wizard-install.log')
+    wizard(args.upgrade.resolve(), f'КРОТ обновлён до версии {args.upgrade_version}.',
+           work / 'wizard-upgrade.log')
+    assert [entry['DisplayVersion'] for entry in uninstall_entries()] == [args.upgrade_version]
+    msiexec(work / 'wizard-remove.log', '/x', str(args.upgrade.resolve()))
 
     step('a running portable copy is already in the folder, with rights too wide')
     INSTALL.mkdir(parents=True)

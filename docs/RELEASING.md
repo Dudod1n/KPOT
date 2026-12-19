@@ -105,8 +105,10 @@ Workflow [Rust release](../.github/workflows/rust-release.yml) проверяе�
 
 В Windows задача CI также собирает установщик `krot-<версия>-windows-x64.msi` скриптом
 [build_msi.py](../scripts/build_msi.py) из [installer/krot.wxs](../installer/krot.wxs) (WiX Toolset 5.0.2,
-ставится через `dotnet tool`) и проверяет его скриптом [check_installer.py](../scripts/check_installer.py):
-тихая установка, файлы и их права в Program Files, служба, перехват через службу,
+ставится через `dotnet tool`, для русского мастера перед первой сборкой выполните
+`wix extension add -g WixToolset.UI.wixext/5.0.2`) и проверяет его скриптом [check_installer.py](../scripts/check_installer.py):
+ручная установка и обновление с проверкой текста в мастере, тихая установка,
+файлы и их права в Program Files, служба, перехват через службу,
 обновление до пакета старшей версии и удаление без остатков. Установщик входит в артефакт
 Windows и в релиз под этим именем: встроенное обновление установленной копии ищет его по
 точному имени. `UpgradeCode` в `krot.wxs` не меняйте: иначе новая версия встанет рядом со старой.
