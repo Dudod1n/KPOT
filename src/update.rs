@@ -1250,7 +1250,8 @@ fn install_package(package: &Path, manifest: &PackageManifest) -> Result<()> {
     let status = Command::new(crate::service::system_program("msiexec.exe"))
         .arg("/i")
         .arg(path)
-        .args(["/passive", "/norestart"])
+        // The user already agreed in КРОТ. Wait for Finish before restarting the app.
+        .args(["/qf", "/norestart", "KROT_UPDATE_FROM_APP=1"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -155,9 +155,14 @@
          also has a new product code, so distinguish it after FindRelatedProducts. -->
     <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
               Value="КРОТ $(var.Version) установлен. Откройте КРОТ в меню «Пуск»." />
-    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT" After="FindRelatedProducts" Sequence="ui"
-                 Condition="WIX_UPGRADE_DETECTED AND NOT Installed"
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT" Action="ManualUpgradeResult"
+                 After="FindRelatedProducts" Sequence="ui"
+                 Condition="WIX_UPGRADE_DETECTED AND NOT Installed AND KROT_UPDATE_FROM_APP &lt;&gt; &quot;1&quot;"
                  Value="КРОТ обновлён до версии $(var.Version). Откройте КРОТ в меню «Пуск»." />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT" Action="AppUpgradeResult"
+                 After="FindRelatedProducts" Sequence="ui"
+                 Condition="WIX_UPGRADE_DETECTED AND NOT Installed AND KROT_UPDATE_FROM_APP = &quot;1&quot;"
+                 Value="КРОТ обновлён до версии $(var.Version). Нажмите «Готово», чтобы запустить КРОТ." />
 
     <!-- WixUI_Minimal without a license page. -->
     <UI Id="KrotUI">
@@ -175,6 +180,11 @@
       <DialogRef Id="ResumeDlg" />
       <DialogRef Id="UserExit" />
       <DialogRef Id="WelcomeDlg" />
+      <!-- An upgrade accepted in КРОТ goes straight to progress. Keep the final dialogs. -->
+      <InstallUISequence>
+        <Show Dialog="override WelcomeDlg" Before="ProgressDlg"
+              Condition="(NOT Installed OR PATCH) AND NOT (WIX_UPGRADE_DETECTED AND KROT_UPDATE_FROM_APP = &quot;1&quot;)" />
+      </InstallUISequence>
 
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" />
