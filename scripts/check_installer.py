@@ -101,6 +101,66 @@ def msiexec(log, *arguments, install_folder=None):
         raise AssertionError(f'msiexec {" ".join(arguments)} exited with {result.returncode}')
 
 
+def wizard(package, expected, log):
+    """Drive the full Russian MSI UI on a disposable Windows runner, without changing focus."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    user = c.WinDLL('user32', use_last_error=True)
+    callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    user.EnumWindows.argtypes = [callback, w.LPARAM]
+    user.EnumChildWindows.argtypes = [w.HWND, callback, w.LPARAM]
+    user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
+    user.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
+    user.IsWindowVisible.argtypes = [w.HWND]
+    user.IsWindowEnabled.argtypes = [w.HWND]
+    user.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+
+    step(f'check the wizard result: {expected}')
+    process = subprocess.Popen(['msiexec', '/i', str(package), '/norestart', '/l*v!', str(log)])
+    controls = {}
+
+    @callback
+    def child(hwnd, _):
+        text = c.create_unicode_buffer(512)
+        if user.IsWindowVisible(hwnd) and user.GetWindowTextW(hwnd, text, len(text)):
+            controls[text.value.replace('&', '').strip()] = hwnd
+        return True
+
+    @callback
+    def window(hwnd, _):
+        pid = w.DWORD()
+        user.GetWindowThreadProcessId(hwnd, c.byref(pid))
+        if pid.value == process.pid and user.IsWindowVisible(hwnd):
+            user.EnumChildWindows(hwnd, child, 0)
+        return True
+
+    try:
+        deadline = time.monotonic() + MSI_TIMEOUT
+        for button in ['Далее', 'Установить', 'Готово']:
+            while True:
+                assert process.poll() is None, f'wizard exited before {button}: {process.returncode}'
+                controls.clear()
+                user.EnumWindows(window, 0)
+                handle = controls.get(button)
+                if handle and user.IsWindowEnabled(handle):
+                    if button == 'Готово':
+                        assert any(expected in label for label in controls), list(controls)
+                    if not user.PostMessageW(handle, 0x00F5, 0, 0):  # BM_CLICK
+                        raise c.WinError(c.get_last_error())
+                    break
+                assert time.monotonic() < deadline, f'waiting for {button}: {list(controls)}'
+                time.sleep(0.25)
+        assert process.wait(timeout=COMMAND_TIMEOUT) == 0, process.returncode
+    except Exception:
+        print_msi_log(log)
+        raise
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=EXIT_TIMEOUT)
+
+
 def check_install_sequence(package):
     step(f'check action sequence in {package.name}')
     rows = powershell(
@@ -308,6 +368,12 @@ def main():
     installed = str(INSTALL / 'krot.exe')
     own_task = task_name('krot-0123456789abcdef', installed)
     foreign_task = task_name('krot-0123456789abcdef', r'C:\Portable\KROT\krot.exe')
+
+    wizard(args.package.resolve(), f'КРОТ {args.version} установлен.', work / 'wizard-install.log')
+    wizard(args.upgrade.resolve(), f'КРОТ обновлён до версии {args.upgrade_version}.',
+           work / 'wizard-upgrade.log')
+    assert [entry['DisplayVersion'] for entry in uninstall_entries()] == [args.upgrade_version]
+    msiexec(work / 'wizard-remove.log', '/x', str(args.upgrade.resolve()))
 
     step('a running portable copy is already in the folder, with rights too wide')
     INSTALL.mkdir(parents=True)

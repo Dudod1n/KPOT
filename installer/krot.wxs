@@ -151,11 +151,15 @@
                       Condition="NOT REMOVE=&quot;ALL&quot;" />
     </InstallExecuteSequence>
 
-    <!--
-      Without a UI a double-clicked package shows only «Сбор информации» and closes, so
-      nobody sees whether КРОТ was installed or why it failed. This is WixUI_Minimal without
-      the license page (GPL needs no acceptance): welcome, progress, then the result.
-    -->
+    <!-- ExitDialog shows OptionalText only for a new product code. A major upgrade
+         also has a new product code, so distinguish it after FindRelatedProducts. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+              Value="КРОТ $(var.Version) установлен. Откройте КРОТ в меню «Пуск»." />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT" After="FindRelatedProducts" Sequence="ui"
+                 Condition="WIX_UPGRADE_DETECTED AND NOT Installed"
+                 Value="КРОТ обновлён до версии $(var.Version). Откройте КРОТ в меню «Пуск»." />
+
+    <!-- WixUI_Minimal without a license page. -->
     <UI Id="KrotUI">
       <TextStyle Id="WixUI_Font_Normal" FaceName="!(loc.Advanced_Font_FaceName)" Size="!(loc.Advanced_Font_Normal_Size)" />
       <TextStyle Id="WixUI_Font_Bigger" FaceName="!(loc.Advanced_Font_FaceName)" Size="!(loc.Advanced_Font_Bigger_Size)" />
