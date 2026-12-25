@@ -449,9 +449,9 @@ if (-not $Program) {
     $name = $env:KROT_TEST_TASK
     $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" "{1}" "{2}" "{3}" -Elevated' -f $PSCommandPath, $env:KROT_TEST_PROGRAM, $env:KROT_TEST_CONFIG, $env:KROT_TEST_SID
     $action = New-ScheduledTaskAction -Execute "$PSHOME\powershell.exe" -Argument $arguments -WorkingDirectory $PSScriptRoot
-    $principal = New-ScheduledTaskPrincipal -UserId $env:KROT_TEST_SID -LogonType S4U -RunLevel Highest
+    $user = "$env:COMPUTERNAME\$env:KROT_TEST_USER"
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 90)
-    Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Settings $settings | Out-Null
+    Register-ScheduledTask -TaskName $name -Action $action -User $user -Password $env:KROT_TEST_PASSWORD -RunLevel Highest -Settings $settings | Out-Null
     try {
         Start-ScheduledTask -TaskName $name
         $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -547,8 +547,9 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
     let output = powershell(
         directory,
         "filtered.ps1",
-        "",
+        &workspace.user.name,
         &[
+            ("KROT_TEST_PASSWORD", workspace.user.password.as_ref()),
             (
                 "KROT_TEST_TASK",
                 format!("{}-enable", name(&config)).as_ref(),
