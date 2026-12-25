@@ -226,6 +226,22 @@ pub fn registered(_config: &Path, _kind: Kind, _any_copy: bool) -> anyhow::Resul
     Ok(false)
 }
 
+// [DEBUG-144] Check CI at build time: Start-Process -Credential can replace the
+// environment. Only this regression creates the file in its working directory.
+#[cfg(windows)]
+pub(crate) fn debug_144(stage: impl std::fmt::Display) {
+    use std::io::Write;
+    if cfg!(debug_assertions)
+        && option_env!("CI") == Some("true")
+        && !elevated()
+        && let Ok(mut log) = std::fs::OpenOptions::new()
+            .append(true)
+            .open("krot-ci-debug-144.log")
+    {
+        let _ = writeln!(log, "[DEBUG-144] {stage}");
+    }
+}
+
 #[cfg(windows)]
 mod system {
     use super::*;
@@ -347,12 +363,24 @@ mod system {
     }
 
     fn schtasks(arguments: &[&str]) -> Result<std::process::Output> {
-        Command::new(schtasks_path())
+        let operation = match arguments.first() {
+            Some(&"/create") => "create",
+            Some(&"/query") => "query",
+            Some(&"/delete") => "delete",
+            _ => "other",
+        };
+        debug_144(format_args!("schtasks {operation} start"));
+        let output = Command::new(schtasks_path())
             .args(arguments)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .output()
-            .context("Не удалось запустить планировщик заданий Windows")
+            .context("Не удалось запустить планировщик заданий Windows");
+        let success = output.as_ref().is_ok_and(|output| output.status.success());
+        debug_144(format_args!(
+            "schtasks {operation} returned success={success}"
+        ));
+        output
     }
 
     /// Starts `file` with administrator rights after the user's consent. With `wait` it also
@@ -379,15 +407,17 @@ mod system {
             info.lpFile = file.as_ptr();
             info.lpParameters = parameters.as_ptr();
             info.nShow = SW_HIDE;
-            ensure!(
-                ShellExecuteExW(&mut info) != 0,
-                "Права администратора не предоставлены."
-            );
+            debug_144("ShellExecuteExW start");
+            let started = ShellExecuteExW(&mut info) != 0;
+            debug_144(format_args!("ShellExecuteExW returned success={started}"));
+            ensure!(started, "Права администратора не предоставлены.");
             if !wait {
                 return Ok(());
             }
             ensure!(!info.hProcess.is_null(), "Программа не запустилась.");
+            debug_144("WaitForSingleObject start");
             WaitForSingleObject(info.hProcess, INFINITE);
+            debug_144("WaitForSingleObject returned");
             let mut code = 1;
             let read = GetExitCodeProcess(info.hProcess, &mut code);
             CloseHandle(info.hProcess);
