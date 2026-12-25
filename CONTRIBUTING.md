@@ -65,6 +65,28 @@ Linux-тест трея запускается отдельно на изоли�
 dbus-run-session -- cargo test --locked --test tray_linux -- --ignored
 ```
 
+### Промежуточные проверки Windows
+
+Сокращайте только повторный локальный прогон той же задачи в том же чистом worktree при неизменных ветке, BASE и окружении. Запускайте команды из корня worktree. В `FULL_SHA` укажите полный SHA коммита, на котором успешно прошли все локальные проверки.
+
+```sh
+git status --porcelain --untracked-files=normal
+git merge-base --is-ancestor "$FULL_SHA" HEAD
+git diff --no-relative --no-renames --name-status "$FULL_SHA" HEAD
+```
+
+Требуются пустой вывод `status`, успешный `merge-base` и непустой `diff` только со статусом `M` для одного или обоих файлов `tests/autostart_windows.rs` и `tests/scheduler_windows.rs`. Ускоренный прогон выполняйте на Linux с уже установленным таргетом `x86_64-pc-windows-gnu`. Используйте прежние `CARGO_TARGET_DIR` и `KROT_RELAY_DIR` с обеими сборками relay при `KROT_REQUIRE_RELAY=1`. Если любое условие не выполнено, проведите полный прогон.
+
+```sh
+cargo fmt --all --check
+cargo clippy -p krot --target x86_64-pc-windows-gnu --locked --test autostart_windows --test scheduler_windows -- -D warnings
+cargo test -p krot --target x86_64-pc-windows-gnu --locked --test autostart_windows --test scheduler_windows --no-run
+```
+
+Ошибка любой из этих проверок блокирует push. Успешный результат действителен только при неизменном HEAD.
+
+Тесты запускаются на Windows в обычном CI. После разрешённого push в рабочую ветку найдите последний запуск `.github/workflows/rust.yml` по событию `push` с точным совпадением ветки и SHA. В текущей попытке этого запуска проверьте шаг `Run cargo test --workspace --locked` задания `rust (windows-latest)`. При ошибке сразу начните исправление по логу, не дожидаясь остальных заданий. Это только ранняя диагностика. Перед рекомендацией слияния обязателен успешный полный CI для этого SHA.
+
 ## Устройство кода
 
 SSH и обращения к фоновому процессу выполняются вне потока окна. Формат конфигурации и локальный протокол требуют совместимости между окном, CLI и фоновым процессом.
