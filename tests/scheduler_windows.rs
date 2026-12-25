@@ -445,6 +445,7 @@ const FILTERED_ADMIN: &str = r#"
 param($Program, $Config, $Sid, [switch]$Elevated)
 $ErrorActionPreference = 'Stop'
 try {
+    $env:TEMP = $env:TMP = $PSScriptRoot
     Add-Type -Name Token -Namespace Krot -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError=true)]
 public static extern bool GetTokenInformation(System.IntPtr token, int info, out int value, int size, out int length);
@@ -481,20 +482,13 @@ public static extern bool GetTokenInformation(System.IntPtr token, int info, out
 }
 "#;
 
-enum AdminStep {
-    Enable,
-    StatusAndDisable,
-}
-
-/// Keep both logons free of LOGON_WITH_PROFILE so the user's hive can be removed.
-fn run_admin_step(workspace: &Workspace, script: &Path, config: &Path, step: AdminStep) {
+/// Run enable with a batch token without loading the user's profile.
+fn enable_as_batch_user(workspace: &Workspace, script: &Path, config: &Path) {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr::null_mut;
     use windows_sys::Win32::{
         Foundation::WAIT_OBJECT_0,
-        Security::{
-            LOGON32_LOGON_BATCH, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
-        },
+        Security::{LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, LogonUserW},
         System::Threading::{
             CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW,
             GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
@@ -504,10 +498,6 @@ fn run_admin_step(workspace: &Workspace, script: &Path, config: &Path, step: Adm
 
     let user = &workspace.user;
     assert!(matches!(user.account, Account::Administrator));
-    let (logon, switch, timeout) = match step {
-        AdminStep::Enable => (LOGON32_LOGON_BATCH, " -Elevated", 90_000),
-        AdminStep::StatusAndDisable => (LOGON32_LOGON_INTERACTIVE, "", 120_000),
-    };
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
     let name = wide(&user.name);
     let password = wide(&user.password);
@@ -527,7 +517,7 @@ fn run_admin_step(workspace: &Workspace, script: &Path, config: &Path, step: Adm
          USERPROFILE={dir}\0WINDIR={root}\0"
     ));
     let mut command = wide(&format!(
-        r#"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{}" "{}" "{}" "{}"{switch}"#,
+        r#"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{}" "{}" "{}" "{}" -Elevated"#,
         script.display(),
         workspace.program.display(),
         config.display(),
@@ -550,7 +540,7 @@ fn run_admin_step(workspace: &Workspace, script: &Path, config: &Path, step: Adm
                 name.as_ptr(),
                 windows_sys::core::w!("."),
                 password.as_ptr(),
-                logon,
+                LOGON32_LOGON_BATCH,
                 LOGON32_PROVIDER_DEFAULT,
                 &mut token,
             ),
@@ -575,7 +565,7 @@ fn run_admin_step(workspace: &Workspace, script: &Path, config: &Path, step: Adm
         drop(OwnedHandle::from_raw_handle(info.hThread));
         drop(token);
         let handle = process.as_raw_handle();
-        let wait = WaitForSingleObject(handle, timeout);
+        let wait = WaitForSingleObject(handle, 90_000);
         if wait != WAIT_OBJECT_0 {
             TerminateProcess(handle, 1);
             WaitForSingleObject(handle, 5_000);
@@ -634,7 +624,7 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
         eprintln!("Scheduler #143 {stage}: {}", combined(&output).trim());
     };
     log_profile("before first logon");
-    run_admin_step(&workspace, &script, &config, AdminStep::Enable);
+    enable_as_batch_user(&workspace, &script, &config);
     log_profile("after enable");
     if let Ok(error) = fs::read_to_string(directory.join("error")) {
         panic!("{error}");
@@ -649,7 +639,21 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
     assert_eq!(before.len(), 1, "{before:?}");
     assert!(remembered_before);
 
-    run_admin_step(&workspace, &script, &config, AdminStep::StatusAndDisable);
+    let (ok, printed) = workspace.user.run(
+        directory,
+        Path::new("powershell.exe"),
+        &[
+            "-NoProfile".as_ref(),
+            "-NonInteractive".as_ref(),
+            "-ExecutionPolicy".as_ref(),
+            "Bypass".as_ref(),
+            "-File".as_ref(),
+            script.as_os_str(),
+            workspace.program.as_os_str(),
+            config.as_os_str(),
+            workspace.user.sid.as_ref(),
+        ],
+    );
     log_profile("after status/disable");
     let error = fs::read_to_string(directory.join("error")).ok();
     let status = fs::read_to_string(directory.join("status")).unwrap_or_default();
@@ -665,12 +669,13 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
         after.len()
     );
     // Keep both answers in the CI log even when libtest hides a passing test's output.
-    if error.is_none() {
+    if ok && error.is_none() {
         writeln!(std::io::stderr(), "Scheduler #143: {report}").unwrap();
     }
     drop(cleanup);
     workspace.remove();
     assert!(listed(&all).is_empty());
+    assert!(ok, "{printed}");
     if let Some(error) = error {
         panic!("{error}");
     }
