@@ -74,12 +74,13 @@ dbus-run-session -- cargo test --locked --test tray_linux -- --ignored
 Сокращайте только повторный локальный прогон той же задачи в том же чистом worktree при неизменных ветке, BASE и окружении. Запускайте команды из корня worktree. В `FULL_SHA` укажите полный SHA коммита, на котором успешно прошли все локальные проверки.
 
 ```sh
-git status --porcelain --untracked-files=normal
+git -c core.fsmonitor=false ls-files -v
+git -c core.fsmonitor=false status --porcelain --untracked-files=normal
 git merge-base --is-ancestor "$FULL_SHA" HEAD
 git diff --no-relative --no-renames --name-status "$FULL_SHA" HEAD
 ```
 
-Требуются пустой вывод `status`, успешный `merge-base` и непустой `diff` только со статусом `M` для одного или обоих файлов `tests/autostart_windows.rs` и `tests/scheduler_windows.rs`.
+В выводе `ls-files -v` не должно быть записей с меткой `S` или строчной буквой в начале. Такие флаги индекса могут скрыть изменения. При их наличии остановитесь и сохраните данные. Для проверки используйте чистое дерево на том же HEAD. Требуются пустой вывод `status`, успешный `merge-base` и непустой `diff` только со статусом `M` для одного или обоих файлов `tests/autostart_windows.rs` и `tests/scheduler_windows.rs`.
 
 Для ускоренного прогона на Linux должны быть уже установлены таргет Rust `x86_64-pc-windows-gnu` и рабочий комплект MinGW-w64. Минимальный набор инструментов включает `x86_64-w64-mingw32-gcc`, `x86_64-w64-mingw32-ar`, `x86_64-w64-mingw32-windres` и `x86_64-w64-mingw32-dlltool`. Используйте прежние `CARGO_TARGET_DIR` и `KROT_RELAY_DIR` с обеими сборками relay при `KROT_REQUIRE_RELAY=1`. Если комплект неполон или любое другое условие не выполнено, сразу проведите полный локальный прогон без установки дополнительных инструментов.
 
@@ -115,7 +116,7 @@ SSH и обращения к фоновому процессу выполняю�
 3. До удаления на GitHub проверьте локальное состояние. При расхождении или недоступности любого дерева сохраните ветку и данные.
    - Если локальная ветка существует, она должна указывать на `$head`. По `git worktree list --porcelain` убедитесь, что ветка не занята в другом дереве. Проверьте также незавершённые `rebase` и `bisect` во всех деревьях, включая `detached HEAD`. Если операция затрагивает эту ветку или определить ветку нельзя, остановитесь.
    - Если дерево задачи существует, сверьте его путь и убедитесь, что оно не используется и не заблокировано. В нём должны совпадать `git branch --show-current` с `$branch` и `git rev-parse HEAD` с `$head`.
-   - В дереве задачи проверьте `git ls-files -v`. При метке `S` или любой строчной букве в начале записи остановитесь. Флаги `skip-worktree` и `assume-unchanged` могут скрывать изменения. Вывод `git status --short --ignored --untracked-files=all` должен быть пустым.
+   - В дереве задачи проверьте `git -c core.fsmonitor=false ls-files -v`. При метке `S` или любой строчной букве в начале записи остановитесь. Флаги `skip-worktree` и `assume-unchanged` могут скрывать изменения. Вывод `git -c core.fsmonitor=false -c core.untrackedCache=false status --short --ignored --untracked-files=all` должен быть пустым.
 4. Проверьте точную ссылку `refs/heads/$branch` через `git ls-remote --heads origin`. При другом SHA остановитесь. Если запрос успешно подтвердил отсутствие ветки, переходите к шагу 5. При совпадении SHA выполните `git push --no-follow-tags --force-with-lease="refs/heads/$branch:$head" origin ":refs/heads/$branch"`. Это удаление одной ветки с проверкой SHA на сервере. Повторным запросом подтвердите её отсутствие.
 5. Повторите шаг 3 перед локальной очисткой. Из основного рабочего дерева удалите оставшееся дерево задачи командой `git worktree remove` для проверенного пути без `--force`. Удалите локальную ветку задачи, только если она свободна во всех рабочих деревьях и по-прежнему указывает на `$head`. Проверьте результат через `git branch --list` и `git worktree list`. Сообщите владельцу, что удалено, что уже отсутствовало и что сохранено.
 

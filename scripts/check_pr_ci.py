@@ -151,7 +151,7 @@ def latest_run(matching, number, event):
         # A queued rerun may still carry an earlier start time.
         if latest and run['status'] == 'completed' and started < latest_start and updated < latest_update:
             continue
-        if event == 'pull_request' and not run['pull_requests']:
+        if event == 'pull_request' and len(run['pull_requests']) != 1:
             if checkout_pr(run) != number:
                 continue
         if latest:

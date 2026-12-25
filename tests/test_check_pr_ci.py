@@ -197,6 +197,13 @@ class CheckPrTests(unittest.TestCase):
         with self.subTest(ref='missing'):
             self.check(False)
 
+    def test_multiple_pr_associations_require_the_reviewed_ref(self):
+        self.fork()
+        self.run['pull_requests'] = [{'number': number, 'head': {'sha': HEAD}} for number in (7, 8)]
+        self.check(True)
+        self.fork_checkout(1, 8)
+        self.check(False)
+
     def test_fork_with_empty_pr_list_requires_the_exact_merge(self):
         self.fork()
         self.assertEqual(self.check(True)['tested_sha'], MERGE)
