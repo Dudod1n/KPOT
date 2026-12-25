@@ -78,6 +78,7 @@ class CheckPrTests(unittest.TestCase):
         self.ancestor = BASE
         self.parents = [BASE, HEAD]
         self.checkout = {1: HEAD, 2: HEAD, 3: HEAD}
+        self.refs = {}
         self.logs = {}
         self.workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/rust.yml').read_bytes()
         self.other_workflow = self.workflow
@@ -101,20 +102,22 @@ class CheckPrTests(unittest.TestCase):
             return {'workflow_runs': self.runs, 'total_count': total}
         if path == 'actions/runs/42/attempts/2/jobs?per_page=100':
             return {'jobs': self.jobs}
-        if path == 'actions/runs/43/attempts/1/jobs?per_page=100':
-            return {'jobs': [self.other_relay]}
+        if path == 'actions/runs/43/attempts/2/jobs?per_page=100':
+            return {'jobs': self.other_jobs}
         self.fail(f'Unexpected API request {path}')
 
     def job_log(self, job):
-        git = r'"C:\Program Files\Git\bin\git.exe"' if job == 3 else '/usr/bin/git'
-        return [f'##[group]{CHECKOUT}', '##[endgroup]', '##[group]Getting Git version info',
-                '##[endgroup]', f'[command]{git} log -1 --format=%H', self.checkout[job],
-                f'##[group]{INSTALL if job in (1, 4) else DOWNLOAD}']
+        git = r'"C:\Program Files\Git\bin\git.exe"' if job in (3, 6) else '/usr/bin/git'
+        lines = [f'##[group]{CHECKOUT}', '##[endgroup]', '##[group]Getting Git version info', '##[endgroup]']
+        if job in self.refs:
+            lines.append(f'[command]{git} checkout --progress --force refs/remotes/pull/{self.refs[job]}/merge')
+        return lines + [f'[command]{git} log -1 --format=%H', self.checkout[job],
+                        f'##[group]{INSTALL if job in (1, 4) else DOWNLOAD}']
 
     def get(self, path):
         if path.startswith('actions/jobs/'):
             job = int(path.split('/')[2])
-            newline = '\r\n' if job == 3 else '\n'
+            newline = '\r\n' if job in (3, 6) else '\n'
             lines = self.logs.get(job, self.job_log(job))
             return ''.join(f'2026-12-25T14:50:05.0673865Z {line}{newline}' for line in lines).encode()
         return json.dumps(self.github(path)).encode()
@@ -177,23 +180,31 @@ class CheckPrTests(unittest.TestCase):
                 with self.subTest(job=job), patch.dict(self.logs, {job: incomplete}):
                     self.check(False)
 
-    def fork_checkout(self, job, number):
-        self.logs[job] = self.job_log(job)
-        ref = f'refs/remotes/pull/{number}/merge'
-        self.logs[job].insert(-3, f'[command]/usr/bin/git checkout --progress --force {ref}')
-
     def fork(self):
         self.pr['head']['repo'] = {'full_name': 'contributor/KPOT'}
         self.run.update(event='pull_request', head_repository=self.pr['head']['repo'], pull_requests=[])
         self.checkout = dict.fromkeys(self.checkout, MERGE)
-        self.fork_checkout(1, 7)
+        self.refs = dict.fromkeys(self.checkout, 7)
+
+    def test_single_pr_association_requires_the_reviewed_ref_in_every_job(self):
+        self.fork()
+        self.run['pull_requests'] = [{'number': 7, 'head': {'sha': HEAD}}]
+        self.check(True)
+        for job in self.checkout:
+            lines = self.job_log(job)
+            wrong = lines[-4].replace('/7/', '/8/')
+            detached = lines[-4].replace('refs/remotes/pull/7/merge', MERGE)
+            for commands in ([wrong], [], [lines[-4], wrong], [lines[-4], detached]):
+                log = lines[:-4] + commands + lines[-3:]
+                with self.subTest(job=job, commands=commands), patch.dict(self.logs, {job: log}):
+                    self.check(False)
 
     def test_single_fork_run_without_pr_association_requires_the_reviewed_ref(self):
         self.fork()
-        self.fork_checkout(1, 8)
+        self.refs[1] = 8
         with self.subTest(ref='wrong'):
             self.check(False)
-        del self.logs[1]
+        del self.refs[1]
         with self.subTest(ref='missing'):
             self.check(False)
 
@@ -201,7 +212,7 @@ class CheckPrTests(unittest.TestCase):
         self.fork()
         self.run['pull_requests'] = [{'number': number, 'head': {'sha': HEAD}} for number in (7, 8)]
         self.check(True)
-        self.fork_checkout(1, 8)
+        self.refs[1] = 8
         self.check(False)
 
     def test_fork_with_empty_pr_list_requires_the_exact_merge(self):
@@ -210,14 +221,50 @@ class CheckPrTests(unittest.TestCase):
         self.checkout[2] = HEAD
         self.check(False)
 
-    def two_fork_prs(self):
+    def two_fork_prs(self, jobs=(1,)):
         self.fork()
-        self.runs.append(dict(self.run, id=43, run_number=6, run_attempt=1,
-                              run_started_at='2026-12-25T14:30:00Z', updated_at='2026-12-25T14:35:00Z'))
-        self.other_relay = dict(self.jobs[0], id=4, run_id=43, run_attempt=1,
-                                steps=[s.copy() for s in self.jobs[0]['steps']])
-        self.checkout[4] = OTHER
-        self.fork_checkout(4, 8)
+        self.runs = [self.run, dict(self.run, id=43, run_number=6,
+                                    run_started_at='2026-12-25T14:30:00Z', updated_at='2026-12-25T14:35:00Z')]
+        self.other_jobs = []
+        for job in self.jobs:
+            if job['id'] in jobs:
+                job_id = job['id'] + 3
+                self.other_jobs.append(dict(job, id=job_id, run_id=43, steps=[s.copy() for s in job['steps']]))
+                self.checkout[job_id] = OTHER
+                self.refs[job_id] = 8
+
+    def test_partial_rerun_without_relay_can_identify_another_pr_but_cannot_confirm_ours(self):
+        for jobs in ((2,), (3,), (2, 3)):
+            with self.subTest(jobs=jobs):
+                self.two_fork_prs(jobs)
+                self.assertIn('/42/attempts/2', self.check(True)['run'])
+                for job in self.other_jobs:
+                    self.refs[job['id']] = 7
+                    self.checkout[job['id']] = MERGE
+                self.assertIn('Missing or duplicate job relay', self.check(False)['error'])
+
+    def test_single_pr_association_cannot_fall_back_to_an_older_success(self):
+        self.two_fork_prs((1, 2, 3))
+        self.runs[1]['pull_requests'] = [{'number': 7, 'head': {'sha': HEAD}}]
+        self.checkout.update({4: MERGE, 5: MERGE, 6: MERGE})
+        self.assertIn('/43/attempts/2', self.check(False)['error'])
+        del self.refs[4]
+        self.assertIn('/43/attempts/2', self.check(False)['error'])
+
+    def test_newer_attempt_needs_consistent_checkout_evidence_to_exclude_it(self):
+        self.two_fork_prs((2, 3))
+        with patch.dict(self.refs, {6: 7}):
+            self.check(False)
+            with patch.dict(self.other_jobs[1], name='unknown'):
+                self.check(False)
+        with patch.dict(self.checkout, {6: MERGE}):
+            self.check(False)
+        with patch.dict(self.other_jobs[1], run_attempt=1):
+            self.check(False)
+        del self.refs[6]
+        self.check(False)
+        self.other_jobs.clear()
+        self.check(False)
 
     def test_newer_run_for_another_fork_pr_does_not_hide_the_reviewed_merge(self):
         self.two_fork_prs()
@@ -228,26 +275,27 @@ class CheckPrTests(unittest.TestCase):
     def test_failed_relay_tests_can_only_be_ignored_for_another_fork_pr(self):
         self.two_fork_prs()
         self.runs[1]['conclusion'] = 'failure'
-        self.other_relay['conclusion'] = 'failure'
-        self.other_relay['steps'][3]['conclusion'] = 'failure'
+        self.other_jobs[0]['conclusion'] = 'failure'
+        self.other_jobs[0]['steps'][3]['conclusion'] = 'failure'
+        self.other_jobs.append({'name': 'rust', 'conclusion': 'skipped', 'steps': []})
         self.assertIn('/42/attempts/2', self.check(True)['run'])
-        self.fork_checkout(4, 7)
-        self.assertIn('/43/attempts/1', self.check(False)['error'])
-        del self.logs[4]
+        self.refs[4] = 7
+        self.assertIn('/43/attempts/2', self.check(False)['error'])
+        del self.refs[4]
         self.check(False)
 
     def test_only_checkout_must_succeed_to_identify_another_pr(self):
         self.two_fork_prs()
         self.runs[1]['conclusion'] = 'failure'
-        self.other_relay['conclusion'] = 'failure'
-        self.other_relay['steps'][1]['conclusion'] = 'failure'
+        self.other_jobs[0]['conclusion'] = 'failure'
+        self.other_jobs[0]['steps'][1]['conclusion'] = 'failure'
         self.assertIn('/42/attempts/2', self.check(True)['run'])
-        self.other_relay['steps'][0]['conclusion'] = 'failure'
+        self.other_jobs[0]['steps'][0]['conclusion'] = 'failure'
         self.check(False)
 
     def test_only_trusted_unambiguous_checkout_can_exclude_a_newer_run(self):
         self.two_fork_prs()
-        lines = self.logs[4]
+        lines = self.job_log(4)
         before, command, after = lines[:-4], lines[-4], lines[-3:]
         same_pr = command.replace('/8/', '/7/')
         for log in (lines[1:], lines[:-1], before + after + [command],
@@ -370,6 +418,7 @@ class CheckPrTests(unittest.TestCase):
         self.pr['base']['ref'] = 'main'
         self.pr['head']['ref'] = 'dev'
         self.checkout = dict.fromkeys(self.checkout, MERGE)
+        self.refs = dict.fromkeys(self.checkout, 7)
         self.run.update(event='pull_request', head_branch='dev',
                         pull_requests=[{'number': 7, 'head': {'sha': HEAD}}])
         self.assertEqual(self.check(True)['tested_sha'], MERGE)

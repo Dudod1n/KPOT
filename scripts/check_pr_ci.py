@@ -103,16 +103,35 @@ def checkout_evidence(job, *, require_following_success=True):
     return commits.pop().decode('ascii'), checkout
 
 
-def checkout_pr(run):
-    job = completed_job(run_jobs(run), run, 'relay')
-    sha, checkout = checkout_evidence(job, require_following_success=False)
-    check_workflow(sha, run_url(run))
-    pr = re.search(rb'^\S+ \[command\]/usr/bin/git checkout --progress --force '
-                   rb'refs/remotes/pull/([1-9][0-9]*)/merge\r?$', checkout, re.M)
+def checkout_number(job, checkout, url):
+    git = rb'"C:\Program Files\Git\bin\git.exe"' if job['name'] == 'rust (windows-latest)' else b'/usr/bin/git'
+    commands = re.findall(rb'^\S+ \[command\]' + re.escape(git) + rb' checkout ([^\r\n]*)\r?$', checkout, re.M)
+    pr = re.fullmatch(rb'--progress --force refs/remotes/pull/([1-9][0-9]*)/merge',
+                      commands[0] if len(commands) == 1 else b'')
     refs = set(re.findall(rb"(?:^|[\s:'])refs/remotes/pull/([^\s']+)", checkout))
     if not pr or refs != {pr[1] + b'/merge'}:
-        raise ValueError(f'Cannot confirm PR checkout: {run_url(run)}')
+        raise ValueError(f'Cannot confirm PR checkout: {url}')
     return int(pr[1])
+
+
+def checkout_pr(run):
+    # A partial rerun may omit relay. All available checkouts must agree.
+    jobs = run_jobs(run)
+    url = run_url(run)
+    evidence = set()
+    for job in jobs:
+        if job['name'] not in JOBS:
+            if job['conclusion'] == 'skipped' and not job['steps']:
+                continue
+            raise ValueError(f'Unexpected CI job: {url}')
+        completed_job(jobs, run, job['name'])
+        sha, checkout = checkout_evidence(job, require_following_success=False)
+        evidence.add((checkout_number(job, checkout, url), sha))
+    if len(evidence) != 1:
+        raise ValueError(f'Cannot confirm PR checkout: {url}')
+    number, sha = evidence.pop()
+    check_workflow(sha, url)
+    return number
 
 
 def attempt_times(run):
@@ -204,7 +223,7 @@ def completed_job(jobs, run, name):
     return job
 
 
-def check_run(run, head_sha, merge_sha):
+def check_run(run, number, head_sha, merge_sha):
     expected = merge_sha or head_sha
     url = run_url(run)
     if run['status'] != 'completed' or run['conclusion'] != 'success':
@@ -218,8 +237,8 @@ def check_run(run, head_sha, merge_sha):
             raise ValueError(f'Unconfirmed job {name}: {url}')
         check_steps(job, url)
         # The event SHA doesn't prove which ref actions/checkout actually built.
-        sha, _ = checkout_evidence(job)
-        if sha != expected:
+        sha, checkout = checkout_evidence(job)
+        if sha != expected or (run['event'] == 'pull_request' and checkout_number(job, checkout, url) != number):
             raise ValueError(f'Wrong checkout in {name}: {url}')
         results[name] = job['conclusion']
     return {'event': run['event'], 'run': url, 'jobs': results, 'tested_sha': expected}
@@ -239,7 +258,7 @@ def verify(number, base_sha, head_sha):
             raise ValueError('Test merge does not match the reviewed base and HEAD')
     runs = matching_runs(number, head_sha, source, branch, event)
     run = latest_run(runs, number, event)
-    result = check_run(run, head_sha, merge_sha)
+    result = check_run(run, number, head_sha, merge_sha)
     # Recheck all candidates, including attempts excluded by their checkout logs.
     if matching_runs(number, head_sha, source, branch, event) != runs:
         raise ValueError('CI changed during verification')
