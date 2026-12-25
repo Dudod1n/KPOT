@@ -440,12 +440,11 @@ fn the_elevated_task_definition_and_the_autostart_status_need_no_user_environmen
 }
 
 /// A batch logon need not give a split token. Use it only for enable, then sign the same
-/// local administrator in with Start-Process -Credential for status and disable.
+/// local administrator in interactively for status and disable.
 const FILTERED_ADMIN: &str = r#"
 param($Program, $Config, $Sid, [switch]$Elevated)
 $ErrorActionPreference = 'Stop'
 try {
-    $env:TEMP = $env:TMP = $PSScriptRoot
     Add-Type -Name Token -Namespace Krot -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError=true)]
 public static extern bool GetTokenInformation(System.IntPtr token, int info, out int value, int size, out int length);
@@ -482,31 +481,53 @@ public static extern bool GetTokenInformation(System.IntPtr token, int info, out
 }
 "#;
 
-/// Task Scheduler can keep the temporary user's hive loaded even after the task exits.
-/// Run only enable with a batch logon, without LOGON_WITH_PROFILE.
-fn enable_as_batch_user(workspace: &Workspace, script: &Path, config: &Path) {
+enum AdminStep {
+    Enable,
+    StatusAndDisable,
+}
+
+/// Keep both logons free of LOGON_WITH_PROFILE so the user's hive can be removed.
+fn run_admin_step(workspace: &Workspace, script: &Path, config: &Path, step: AdminStep) {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use windows_sys::Win32::{
         Foundation::WAIT_OBJECT_0,
-        Security::{LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, LogonUserW},
+        Security::{
+            LOGON32_LOGON_BATCH, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
+        },
         System::Threading::{
-            CREATE_NO_WINDOW, CreateProcessWithTokenW, GetExitCodeProcess, PROCESS_INFORMATION,
-            STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW,
+            GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
+            WaitForSingleObject,
         },
     };
 
     let user = &workspace.user;
     assert!(matches!(user.account, Account::Administrator));
+    let (logon, switch, timeout) = match step {
+        AdminStep::Enable => (LOGON32_LOGON_BATCH, " -Elevated", 90_000),
+        AdminStep::StatusAndDisable => (LOGON32_LOGON_INTERACTIVE, "", 120_000),
+    };
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
     let name = wide(&user.name);
     let password = wide(&user.password);
-    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let application = wide(powershell.to_str().unwrap());
-    let directory = wide(config.parent().unwrap().to_str().unwrap());
+    let root = std::env::var("SystemRoot").unwrap();
+    let drive = std::env::var("SystemDrive").unwrap();
+    let system = format!(r"{root}\System32");
+    let powershell = format!(r"{system}\WindowsPowerShell\v1.0");
+    let application = wide(&format!(r"{powershell}\powershell.exe"));
+    let dir = config.parent().unwrap().to_str().unwrap();
+    let directory = wide(dir);
+    // Supply a sorted environment instead of asking Windows to build one from the profile.
+    // The final NUL here and the one added by wide terminate the block.
+    let environment = wide(&format!(
+        "APPDATA={dir}\0ComSpec={system}\\cmd.exe\0LOCALAPPDATA={dir}\0\
+         PATH={system};{root};{system}\\Wbem;{powershell}\0\
+         SystemDrive={drive}\0SystemRoot={root}\0TEMP={dir}\0TMP={dir}\0\
+         USERPROFILE={dir}\0WINDIR={root}\0"
+    ));
     let mut command = wide(&format!(
-        r#"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{}" "{}" "{}" "{}" -Elevated"#,
+        r#"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{}" "{}" "{}" "{}"{switch}"#,
         script.display(),
         workspace.program.display(),
         config.display(),
@@ -529,7 +550,7 @@ fn enable_as_batch_user(workspace: &Workspace, script: &Path, config: &Path) {
                 name.as_ptr(),
                 windows_sys::core::w!("."),
                 password.as_ptr(),
-                LOGON32_LOGON_BATCH,
+                logon,
                 LOGON32_PROVIDER_DEFAULT,
                 &mut token,
             ),
@@ -542,8 +563,8 @@ fn enable_as_batch_user(workspace: &Workspace, script: &Path, config: &Path) {
                 0,
                 application.as_ptr(),
                 command.as_mut_ptr(),
-                CREATE_NO_WINDOW,
-                null(),
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                environment.as_ptr().cast(),
                 directory.as_ptr(),
                 &startup,
                 &mut info,
@@ -554,15 +575,15 @@ fn enable_as_batch_user(workspace: &Workspace, script: &Path, config: &Path) {
         drop(OwnedHandle::from_raw_handle(info.hThread));
         drop(token);
         let handle = process.as_raw_handle();
-        let wait = WaitForSingleObject(handle, 90_000);
+        let wait = WaitForSingleObject(handle, timeout);
         if wait != WAIT_OBJECT_0 {
             TerminateProcess(handle, 1);
             WaitForSingleObject(handle, 5_000);
-            panic!("Waiting for elevated enable failed (wait={wait})");
+            panic!("Waiting for filtered.ps1 failed (wait={wait})");
         }
         let mut code = 0;
         check(GetExitCodeProcess(handle, &mut code), "GetExitCodeProcess");
-        assert_eq!(code, 0, "PowerShell failed during elevated enable");
+        assert_eq!(code, 0, "PowerShell failed running filtered.ps1");
     }
 }
 
@@ -602,7 +623,19 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
 
     let script = directory.join("filtered.ps1");
     fs::write(&script, FILTERED_ADMIN).unwrap();
-    enable_as_batch_user(&workspace, &script, &config);
+    let log_profile = |stage: &str| {
+        let user = &workspace.user;
+        let output = powershell(
+            user.scripts.path(),
+            "left.ps1",
+            &user.name,
+            &[("KROT_TEST_SID", user.sid.as_ref())],
+        );
+        eprintln!("Scheduler #143 {stage}: {}", combined(&output).trim());
+    };
+    log_profile("before first logon");
+    run_admin_step(&workspace, &script, &config, AdminStep::Enable);
+    log_profile("after enable");
     if let Ok(error) = fs::read_to_string(directory.join("error")) {
         panic!("{error}");
     }
@@ -616,21 +649,8 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
     assert_eq!(before.len(), 1, "{before:?}");
     assert!(remembered_before);
 
-    let (ok, printed) = workspace.user.run(
-        directory,
-        Path::new("powershell.exe"),
-        &[
-            "-NoProfile".as_ref(),
-            "-NonInteractive".as_ref(),
-            "-ExecutionPolicy".as_ref(),
-            "Bypass".as_ref(),
-            "-File".as_ref(),
-            script.as_os_str(),
-            workspace.program.as_os_str(),
-            config.as_os_str(),
-            workspace.user.sid.as_ref(),
-        ],
-    );
+    run_admin_step(&workspace, &script, &config, AdminStep::StatusAndDisable);
+    log_profile("after status/disable");
     let error = fs::read_to_string(directory.join("error")).ok();
     let status = fs::read_to_string(directory.join("status")).unwrap_or_default();
     let disable = fs::read_to_string(directory.join("disable")).unwrap_or_default();
@@ -645,13 +665,12 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
         after.len()
     );
     // Keep both answers in the CI log even when libtest hides a passing test's output.
-    if ok && error.is_none() {
+    if error.is_none() {
         writeln!(std::io::stderr(), "Scheduler #143: {report}").unwrap();
     }
     drop(cleanup);
     workspace.remove();
     assert!(listed(&all).is_empty());
-    assert!(ok, "{printed}");
     if let Some(error) = error {
         panic!("{error}");
     }
@@ -699,9 +718,7 @@ Write-Output "sid=$($user.SID.Value)"
 try {
     $password = ConvertTo-SecureString $env:KROT_TEST_PASSWORD -AsPlainText -Force
     $credential = New-Object System.Management.Automation.PSCredential ("$env:COMPUTERNAME\$env:KROT_TEST_USER", $password)
-    # Only the standard-user tests need the profile for the Run key.
-    $loadProfile = $env:KROT_TEST_ADMIN -ne '1'
-    $process = Start-Process -FilePath $env:KROT_TEST_PROGRAM -ArgumentList $env:KROT_TEST_ARGUMENTS -Credential $credential -LoadUserProfile:$loadProfile -WorkingDirectory $env:KROT_TEST_DIRECTORY -RedirectStandardOutput $env:KROT_TEST_STDOUT -RedirectStandardError $env:KROT_TEST_STDERR -PassThru
+    $process = Start-Process -FilePath $env:KROT_TEST_PROGRAM -ArgumentList $env:KROT_TEST_ARGUMENTS -Credential $credential -LoadUserProfile -WorkingDirectory $env:KROT_TEST_DIRECTORY -RedirectStandardOutput $env:KROT_TEST_STDOUT -RedirectStandardError $env:KROT_TEST_STDERR -PassThru
 } catch {
     [Console]::Error.WriteLine($_)
     exit 200
@@ -873,7 +890,6 @@ impl StandardUser {
             &self.name,
             &[
                 ("KROT_TEST_PASSWORD", self.password.as_ref()),
-                ("KROT_TEST_ADMIN", self.account.admin_flag()),
                 ("KROT_TEST_PROGRAM", program.as_os_str()),
                 ("KROT_TEST_ARGUMENTS", arguments.as_ref()),
                 ("KROT_TEST_DIRECTORY", directory.as_os_str()),
@@ -884,7 +900,7 @@ impl StandardUser {
         let code = output.status.code();
         assert!(
             !matches!(code, Some(200 | 201) | None),
-            "{} did not run as the test user (code {code:?}): {}",
+            "{} did not run as the standard user (code {code:?}): {}",
             program.display(),
             combined(&output)
         );
