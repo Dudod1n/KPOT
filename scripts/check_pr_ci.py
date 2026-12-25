@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 REPO = 'Dudod1n/KPOT'
 WORKFLOW = '.github/workflows/rust.yml'
 JOBS = ('relay', 'rust (ubuntu-22.04)', 'rust (windows-latest)')
+TEST_STEP = 'Run cargo test --workspace --locked'
 
 
 def get(path):
@@ -91,6 +92,11 @@ def check_run(run, head_sha, merge_sha):
         if (job['head_sha'] != head_sha or job['run_id'] != run_id or job['run_attempt'] != attempt
                 or job['status'] != 'completed' or job['conclusion'] != 'success'):
             raise ValueError(f'Unconfirmed job {name}: {url}')
+        if name.startswith('rust ('):
+            steps = [step for step in job.get('steps', []) if step['name'] == TEST_STEP]
+            if (len(steps) != 1 or steps[0]['status'] != 'completed'
+                    or steps[0]['conclusion'] != 'success'):
+                raise ValueError(f'Unconfirmed step {TEST_STEP} in {name}: {url}')
         # The event SHA doesn't prove which ref actions/checkout actually built.
         if checkout_sha(job['id']) != expected:
             raise ValueError(f'Wrong checkout in {name}: {url}')

@@ -34,6 +34,12 @@ class CheckPrTests(unittest.TestCase):
             {'id': i, 'name': name, 'status': 'completed', 'conclusion': 'success',
              'head_sha': HEAD, 'run_id': 42, 'run_attempt': 2}
             for i, name in enumerate(('relay', 'rust (ubuntu-22.04)', 'rust (windows-latest)'), 1)]
+        for job in self.jobs[1:]:
+            job['steps'] = [
+                {'name': 'Run cargo test --workspace --locked',
+                 'status': 'completed', 'conclusion': 'success'},
+                {'name': 'Platform-specific check', 'status': 'completed', 'conclusion': 'skipped'},
+            ]
         self.runs = [self.run]
         self.tip = BASE
         self.ancestor = BASE
@@ -114,6 +120,14 @@ class CheckPrTests(unittest.TestCase):
             for field, value in [('head_sha', OTHER), ('run_attempt', 1), ('conclusion', 'skipped'),
                                  ('run_id', 41), ('status', 'queued'), ('name', 'other')]:
                 with self.subTest(job=job['name'], field=field), patch.dict(job, {field: value}):
+                    self.check(False)
+
+    def test_each_rust_job_requires_one_successful_workspace_test_step(self):
+        for job in self.jobs[1:]:
+            step = job['steps'][0]
+            for steps in ([], [dict(step, conclusion='skipped')], [step, step],
+                          [dict(step, status='in_progress')], [dict(step, name=step['name'] + ' -v')]):
+                with self.subTest(job=job['name'], steps=steps), patch.dict(job, steps=steps):
                     self.check(False)
 
     def test_stale_review_and_conflicts(self):

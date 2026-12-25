@@ -46,15 +46,19 @@ python scripts/check_rust.py -v
 
 `proto/` — формат кадров UDP-канала и общие метрики, `relay/` — серверный помощник `krot-relay` (только Linux, без tokio). Клиент встраивает статические сборки помощника для `x86_64` и `aarch64` из каталога `KROT_RELAY_DIR` (файлы `krot-relay-x86_64` и `krot-relay-aarch64`) и считает их SHA-256 при сборке. Без этой переменной клиент собирается без помощника; CI и выпуск задают `KROT_REQUIRE_RELAY=1`, и тогда сборка без обоих файлов завершается ошибкой.
 
+Запускайте команды из корня проекта. Если `CARGO_TARGET_DIR` задан, используйте абсолютный путь. Сохраните эти переменные для повторных проверок.
+
 ```sh
 rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-mkdir -p relay-bin
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+export KROT_RELAY_DIR="$CARGO_TARGET_DIR/relay-bin" KROT_REQUIRE_RELAY=1
+mkdir -p "$KROT_RELAY_DIR"
 cargo build --locked -p krot-relay --profile relay --target x86_64-unknown-linux-musl
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
   cargo build --locked -p krot-relay --profile relay --target aarch64-unknown-linux-musl
-cp target/x86_64-unknown-linux-musl/relay/krot-relay relay-bin/krot-relay-x86_64
-cp target/aarch64-unknown-linux-musl/relay/krot-relay relay-bin/krot-relay-aarch64
-KROT_RELAY_DIR="$PWD/relay-bin" KROT_REQUIRE_RELAY=1 cargo build --locked --bins
+cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/relay/krot-relay" "$KROT_RELAY_DIR/krot-relay-x86_64"
+cp "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/relay/krot-relay" "$KROT_RELAY_DIR/krot-relay-aarch64"
+cargo build --locked --bins
 ```
 
 Тесты помощника под `aarch64` запускаются через `qemu-user`: задайте `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64` и `KROT_RELAY_RUNNER=qemu-aarch64`.
@@ -75,7 +79,9 @@ git merge-base --is-ancestor "$FULL_SHA" HEAD
 git diff --no-relative --no-renames --name-status "$FULL_SHA" HEAD
 ```
 
-Требуются пустой вывод `status`, успешный `merge-base` и непустой `diff` только со статусом `M` для одного или обоих файлов `tests/autostart_windows.rs` и `tests/scheduler_windows.rs`. Ускоренный прогон выполняйте на Linux с уже установленным таргетом `x86_64-pc-windows-gnu`. Используйте прежние `CARGO_TARGET_DIR` и `KROT_RELAY_DIR` с обеими сборками relay при `KROT_REQUIRE_RELAY=1`. Если любое условие не выполнено, проведите полный прогон.
+Требуются пустой вывод `status`, успешный `merge-base` и непустой `diff` только со статусом `M` для одного или обоих файлов `tests/autostart_windows.rs` и `tests/scheduler_windows.rs`.
+
+Для ускоренного прогона на Linux должны быть уже установлены таргет Rust `x86_64-pc-windows-gnu` и инструменты `x86_64-w64-mingw32-gcc`, `x86_64-w64-mingw32-ar`, `x86_64-w64-mingw32-windres`. Используйте прежние `CARGO_TARGET_DIR` и `KROT_RELAY_DIR` с обеими сборками relay при `KROT_REQUIRE_RELAY=1`. Если любое условие не выполнено, проведите полный локальный прогон без установки дополнительных инструментов.
 
 ```sh
 cargo fmt --all --check
