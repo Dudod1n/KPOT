@@ -1099,8 +1099,7 @@ fn a_standard_user_turns_autostart_on_and_off_through_its_own_logon_task() {
 /// Expected behaviour that Windows does not give yet: a task that an elevated process
 /// registered is not visible to the user's own processes at all (the root folder of the Task
 /// Scheduler lets users only add tasks, and the task's file belongs to administrators), so
-/// `elevation status` and `elevation disable` report "off" while the task stays and
-/// `autostart enable` does not finish.
+/// `elevation status` and `elevation disable` report "off" while the task stays.
 #[test]
 #[ignore = "an elevated process's tasks are invisible to the standard user: Dudod1n/KPOT#125"]
 fn a_standard_user_keeps_the_choice_and_reports_tasks_that_an_elevated_process_registered() {
@@ -1112,7 +1111,6 @@ fn a_standard_user_keeps_the_choice_and_reports_tasks_that_an_elevated_process_r
     let (user, program, config) = (&workspace.user, &workspace.program, &workspace.config);
     let cleanup = Cleanup(vec![name(config)]);
     let divert = prefix(config, "divert");
-    let logon = prefix(config, "logon");
 
     // An elevated КРОТ remembered the rights in a task of the user.
     let (ok, printed) = krot(program, config, &["elevation", "enable"], &[]);
@@ -1136,24 +1134,62 @@ fn a_standard_user_keeps_the_choice_and_reports_tasks_that_an_elevated_process_r
     assert_eq!(listed(&divert), names);
     assert!(tasks::remembering(config), "{printed}");
 
-    // #66: a logon task that an elevated КРОТ of an older version registered. Turning
-    // autostart on or off fails instead of leaving the task and the Run key both to start КРОТ.
-    let task = names[0].replacen("-divert-", "-logon-", 1);
+    drop(cleanup);
+    assert!(listed(&format!("\\{}-", name(config))).is_empty());
+    workspace.remove();
+}
+
+#[test]
+fn a_standard_user_reports_an_elevated_logon_task_without_hanging_or_adding_run() {
+    if !ci() {
+        return;
+    }
+    assert!(tasks::elevated(), "The CI runner runs as an administrator");
+    let workspace = Workspace::create(Account::Standard);
+    let (user, program, config) = (&workspace.user, &workspace.program, &workspace.config);
+    let cleanup = Cleanup(vec![name(config)]);
+    let logon = prefix(config, "logon");
+
+    // Learn the task name from this copy. Delete it first so the administrator creates
+    // a new task with its own permissions instead of updating the user's task.
+    assert!(workspace.krot(&["autostart", "enable"]).0);
+    let names = listed(&logon);
+    assert_eq!(names.len(), 1);
+    let task = &names[0];
+    assert!(workspace.krot(&["autostart", "disable"]).0);
+    assert!(listed(&logon).is_empty());
+    assert!(!user.run_key(config));
+
     let arguments = format!("--config \"{}\" serve", config.display());
     register_elevated(
         user.scripts.path(),
-        &task,
+        task,
         &task_xml(&user.sid, program, &arguments, true),
     );
-    let (ok, printed) = workspace.krot(&["autostart", "enable"]);
-    assert!(!ok, "{printed}");
-    assert!(printed.contains("задани"), "{printed}");
-    assert!(!user.run_key(config));
-    let (ok, printed) = workspace.krot(&["autostart", "disable"]);
-    assert!(!ok, "{printed}");
-    assert!(printed.contains("задани"), "{printed}");
-    assert!(!user.run_key(config));
-    assert_eq!(listed(&logon), [task]);
+    let definition = || {
+        let output = schtasks(&["/query", "/tn", task, "/xml"]);
+        assert!(output.status.success() && !output.stdout.is_empty());
+        output.stdout
+    };
+    let original = definition();
+    for action in ["enable", "disable"] {
+        eprintln!("Checking autostart {action} with elevation denied");
+        let start = Instant::now();
+        let (ok, printed) = workspace.krot(&["autostart", action]);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "autostart {action} took {elapsed:?}"
+        );
+        assert!(!ok, "autostart {action} unexpectedly succeeded");
+        assert!(
+            printed.contains("задани"),
+            "autostart {action} failed without mentioning the task"
+        );
+        assert!(!user.run_key(config), "{action}: unexpected Run entry");
+        assert_eq!(listed(&logon), names);
+        assert!(definition() == original, "{action}: logon task changed");
+    }
 
     drop(cleanup);
     assert!(listed(&format!("\\{}-", name(config))).is_empty());

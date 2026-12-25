@@ -241,7 +241,9 @@ mod system {
             GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
         },
         UI::{
-            Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+            Shell::{
+                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+            },
             WindowsAndMessaging::SW_HIDE,
         },
     };
@@ -373,7 +375,9 @@ mod system {
             let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
             info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
             if wait {
-                info.fMask = SEE_MASK_NOCLOSEPROCESS;
+                // A denied elevation can leave a shell error dialog waiting forever.
+                // Suppress that dialog while keeping the UAC prompt.
+                info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
             }
             info.lpVerb = verb.as_ptr();
             info.lpFile = file.as_ptr();
