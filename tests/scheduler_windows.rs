@@ -474,13 +474,16 @@ fn token_elevation_type() -> Result<i32, String> {
     Ok(kind)
 }
 
+const ENABLE_ACTIONS: &[&str] = &["enable"];
+const STATUS_DISABLE_ACTIONS: &[&str] = &["status", "disable"];
+
 /// The copied test executable runs only this step, never account setup or cleanup.
 fn administrator_child(test: &Path) -> Result<(), String> {
     use windows_sys::Win32::Security::TokenElevationTypeLimited;
 
-    let (expected, actions): (bool, &[&str]) = match std::env::var("KROT_TEST_STEP").as_deref() {
-        Ok("enable") => (true, &["enable"]),
-        Ok("status-disable") => (false, &["status", "disable"]),
+    let (expected, actions) = match std::env::var("KROT_TEST_STEP").as_deref() {
+        Ok("enable") => (true, ENABLE_ACTIONS),
+        Ok("status-disable") => (false, STATUS_DISABLE_ACTIONS),
         _ => return Err("Missing or invalid administrator step".into()),
     };
     let sid = std::env::var("KROT_TEST_SID").map_err(|_| "Missing test SID")?;
@@ -496,6 +499,7 @@ fn administrator_child(test: &Path) -> Result<(), String> {
     let program = test.with_file_name("krot-cli.exe");
     let config = std::env::current_dir().unwrap().join("config.json");
     for &action in actions {
+        std::fs::write(format!("{action}-{}.started", std::process::id()), []).unwrap();
         let (ok, printed) = krot(&program, &config, &["elevation", action], &[]);
         std::fs::write(action, format!("success={ok}\n{printed}")).unwrap();
     }
@@ -514,11 +518,13 @@ fn run_administrator(workspace: &Workspace, step: AdminStep) -> u32 {
     use std::ptr::null_mut;
     use windows_sys::Win32::{
         Foundation::WAIT_OBJECT_0,
-        Security::{LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, LogonUserW},
+        Security::{
+            LOGON32_LOGON_BATCH, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
+        },
         System::Threading::{
-            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithLogonW,
-            CreateProcessWithTokenW, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW,
-            TerminateProcess, WaitForSingleObject,
+            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW,
+            GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
+            WaitForSingleObject,
         },
     };
 
@@ -534,9 +540,13 @@ fn run_administrator(workspace: &Workspace, step: AdminStep) -> u32 {
     let application = wide(child.to_str().unwrap());
     let dir = workspace.config.parent().unwrap().to_str().unwrap();
     let directory = wide(dir);
-    let mode = match step {
-        AdminStep::Enable => "enable",
-        AdminStep::StatusDisable => "status-disable",
+    let (mode, logon, actions) = match step {
+        AdminStep::Enable => ("enable", LOGON32_LOGON_BATCH, ENABLE_ACTIONS),
+        AdminStep::StatusDisable => (
+            "status-disable",
+            LOGON32_LOGON_INTERACTIVE,
+            STATUS_DISABLE_ACTIONS,
+        ),
     };
     // Supply a sorted environment instead of asking Windows to build one from the profile.
     // The final NUL here and the one added by wide terminate the block.
@@ -563,53 +573,34 @@ fn run_administrator(workspace: &Workspace, step: AdminStep) -> u32 {
     // SAFETY: All strings are NUL-terminated and the command line is writable.
     // Each successful call transfers its new handles to OwnedHandle exactly once.
     unsafe {
-        let flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
-        if matches!(step, AdminStep::Enable) {
-            let mut token = null_mut();
-            check(
-                LogonUserW(
-                    name.as_ptr(),
-                    windows_sys::core::w!("."),
-                    password.as_ptr(),
-                    LOGON32_LOGON_BATCH,
-                    LOGON32_PROVIDER_DEFAULT,
-                    &mut token,
-                ),
-                "LogonUserW",
-            );
-            let token = OwnedHandle::from_raw_handle(token);
-            check(
-                CreateProcessWithTokenW(
-                    token.as_raw_handle(),
-                    0,
-                    application.as_ptr(),
-                    command.as_mut_ptr(),
-                    flags,
-                    environment.as_ptr().cast(),
-                    directory.as_ptr(),
-                    &startup,
-                    &mut info,
-                ),
-                "CreateProcessWithTokenW",
-            );
-        } else {
-            check(
-                CreateProcessWithLogonW(
-                    name.as_ptr(),
-                    windows_sys::core::w!("."),
-                    password.as_ptr(),
-                    0,
-                    application.as_ptr(),
-                    command.as_mut_ptr(),
-                    flags,
-                    environment.as_ptr().cast(),
-                    directory.as_ptr(),
-                    &startup,
-                    &mut info,
-                ),
-                "CreateProcessWithLogonW",
-            );
-        }
+        let mut token = null_mut();
+        check(
+            LogonUserW(
+                name.as_ptr(),
+                windows_sys::core::w!("."),
+                password.as_ptr(),
+                logon,
+                LOGON32_PROVIDER_DEFAULT,
+                &mut token,
+            ),
+            "LogonUserW",
+        );
+        let token = OwnedHandle::from_raw_handle(token);
+        check(
+            CreateProcessWithTokenW(
+                token.as_raw_handle(),
+                0,
+                application.as_ptr(),
+                command.as_mut_ptr(),
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                environment.as_ptr().cast(),
+                directory.as_ptr(),
+                &startup,
+                &mut info,
+            ),
+            "CreateProcessWithTokenW",
+        );
+        drop(token);
         let process = OwnedHandle::from_raw_handle(info.hProcess);
         drop(OwnedHandle::from_raw_handle(info.hThread));
         let handle = process.as_raw_handle();
@@ -618,7 +609,17 @@ fn run_administrator(workspace: &Workspace, step: AdminStep) -> u32 {
         if wait != WAIT_OBJECT_0 {
             TerminateProcess(handle, 1);
             WaitForSingleObject(handle, 5_000);
-            panic!("Waiting for {mode} failed (wait={wait})");
+            let dir = Path::new(dir);
+            let pid = info.dwProcessId;
+            let mut progress = Vec::new();
+            for &action in actions {
+                let reached = dir.join(format!("{action}-{pid}.started")).is_file();
+                let reply = dir.join(action).is_file();
+                progress.push(format!(
+                    "{action}: reached CLI={reached}, reply file={reply}"
+                ));
+            }
+            panic!("Waiting for {mode} failed (wait={wait}, pid={pid}): {progress:?}");
         }
         let mut code = 0;
         check(GetExitCodeProcess(handle, &mut code), "GetExitCodeProcess");
