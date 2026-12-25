@@ -78,14 +78,15 @@ def snapshot(number, base_sha, head_sha):
     return source, branch, 'pull_request', pr['merge_commit_sha']
 
 
-def checkout_evidence(job):
+def checkout_evidence(job, *, require_following_success=True):
     job_id = job['id']
     # Checkout and its successor are the first two Run groups in the trusted workflow.
     following = 'Run rustup toolchain install' if job['name'] == 'relay' else 'Run actions/download-artifact@'
     labels = []
-    for prefix in ('Run actions/checkout@', following):
+    for prefix, require_success in (('Run actions/checkout@', True), (following, require_following_success)):
         steps = [step for step in job['steps'] if step['name'].startswith(prefix)]
-        if len(steps) != 1 or steps[0]['status'] != 'completed' or steps[0]['conclusion'] != 'success':
+        if (len(steps) != 1 or steps[0]['status'] != 'completed'
+                or (require_success and steps[0]['conclusion'] != 'success')):
             raise ValueError(f'Cannot confirm {prefix} for job {job_id}')
         labels.append(steps[0]['name'].encode())
     log = get(f'actions/jobs/{job_id}/logs')
@@ -103,8 +104,8 @@ def checkout_evidence(job):
 
 
 def checkout_pr(run):
-    job = checked_job(run_jobs(run), run, 'relay')
-    sha, checkout = checkout_evidence(job)
+    job = completed_job(run_jobs(run), run, 'relay')
+    sha, checkout = checkout_evidence(job, require_following_success=False)
     check_workflow(sha, run_url(run))
     pr = re.search(rb'^\S+ \[command\]/usr/bin/git checkout --progress --force '
                    rb'refs/remotes/pull/([1-9][0-9]*)/merge\r?$', checkout, re.M)
@@ -150,7 +151,7 @@ def latest_run(matching, number, event):
         # A queued rerun may still carry an earlier start time.
         if latest and run['status'] == 'completed' and started < latest_start and updated < latest_update:
             continue
-        if event == 'pull_request' and len(matching) > 1 and not run['pull_requests']:
+        if event == 'pull_request' and not run['pull_requests']:
             if checkout_pr(run) != number:
                 continue
         if latest:
@@ -192,14 +193,13 @@ def run_jobs(run):
     return api(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")['jobs']
 
 
-def checked_job(jobs, run, name):
+def completed_job(jobs, run, name):
     found = [job for job in jobs if job['name'] == name]
     if len(found) != 1:
         raise ValueError(f'Missing or duplicate job {name}: {run_url(run)}')
     job = found[0]
     if (job['head_sha'] != run['head_sha'] or job['run_id'] != run['id']
-            or job['run_attempt'] != run['run_attempt']
-            or job['status'] != 'completed' or job['conclusion'] != 'success'):
+            or job['run_attempt'] != run['run_attempt'] or job['status'] != 'completed'):
         raise ValueError(f'Unconfirmed job {name}: {run_url(run)}')
     return job
 
@@ -213,7 +213,9 @@ def check_run(run, head_sha, merge_sha):
     jobs = run_jobs(run)
     results = {}
     for name in JOBS:
-        job = checked_job(jobs, run, name)
+        job = completed_job(jobs, run, name)
+        if job['conclusion'] != 'success':
+            raise ValueError(f'Unconfirmed job {name}: {url}')
         check_steps(job, url)
         # The event SHA doesn't prove which ref actions/checkout actually built.
         sha, _ = checkout_evidence(job)

@@ -102,7 +102,7 @@ class CheckPrTests(unittest.TestCase):
         if path == 'actions/runs/42/attempts/2/jobs?per_page=100':
             return {'jobs': self.jobs}
         if path == 'actions/runs/43/attempts/1/jobs?per_page=100':
-            return {'jobs': [dict(self.jobs[0], id=4, run_id=43, run_attempt=1)]}
+            return {'jobs': [self.other_relay]}
         self.fail(f'Unexpected API request {path}')
 
     def job_log(self, job):
@@ -177,10 +177,25 @@ class CheckPrTests(unittest.TestCase):
                 with self.subTest(job=job), patch.dict(self.logs, {job: incomplete}):
                     self.check(False)
 
+    def fork_checkout(self, job, number):
+        self.logs[job] = self.job_log(job)
+        ref = f'refs/remotes/pull/{number}/merge'
+        self.logs[job].insert(-3, f'[command]/usr/bin/git checkout --progress --force {ref}')
+
     def fork(self):
         self.pr['head']['repo'] = {'full_name': 'contributor/KPOT'}
         self.run.update(event='pull_request', head_repository=self.pr['head']['repo'], pull_requests=[])
         self.checkout = dict.fromkeys(self.checkout, MERGE)
+        self.fork_checkout(1, 7)
+
+    def test_single_fork_run_without_pr_association_requires_the_reviewed_ref(self):
+        self.fork()
+        self.fork_checkout(1, 8)
+        with self.subTest(ref='wrong'):
+            self.check(False)
+        del self.logs[1]
+        with self.subTest(ref='missing'):
+            self.check(False)
 
     def test_fork_with_empty_pr_list_requires_the_exact_merge(self):
         self.fork()
@@ -192,17 +207,36 @@ class CheckPrTests(unittest.TestCase):
         self.fork()
         self.runs.append(dict(self.run, id=43, run_number=6, run_attempt=1,
                               run_started_at='2026-12-25T14:30:00Z', updated_at='2026-12-25T14:35:00Z'))
+        self.other_relay = dict(self.jobs[0], id=4, run_id=43, run_attempt=1,
+                                steps=[s.copy() for s in self.jobs[0]['steps']])
         self.checkout[4] = OTHER
-        for job, number in ((1, 7), (4, 8)):
-            self.logs[job] = self.job_log(job)
-            ref = f'refs/remotes/pull/{number}/merge'
-            self.logs[job].insert(-3, f'[command]/usr/bin/git checkout --progress --force {ref}')
+        self.fork_checkout(4, 8)
 
     def test_newer_run_for_another_fork_pr_does_not_hide_the_reviewed_merge(self):
         self.two_fork_prs()
         self.assertIn('/42/attempts/2', self.check(True)['run'])
         self.runs[1]['run_started_at'] = self.run['run_started_at']
         self.assertIn('/42/attempts/2', self.check(True)['run'])
+
+    def test_failed_relay_tests_can_only_be_ignored_for_another_fork_pr(self):
+        self.two_fork_prs()
+        self.runs[1]['conclusion'] = 'failure'
+        self.other_relay['conclusion'] = 'failure'
+        self.other_relay['steps'][3]['conclusion'] = 'failure'
+        self.assertIn('/42/attempts/2', self.check(True)['run'])
+        self.fork_checkout(4, 7)
+        self.assertIn('/43/attempts/1', self.check(False)['error'])
+        del self.logs[4]
+        self.check(False)
+
+    def test_only_checkout_must_succeed_to_identify_another_pr(self):
+        self.two_fork_prs()
+        self.runs[1]['conclusion'] = 'failure'
+        self.other_relay['conclusion'] = 'failure'
+        self.other_relay['steps'][1]['conclusion'] = 'failure'
+        self.assertIn('/42/attempts/2', self.check(True)['run'])
+        self.other_relay['steps'][0]['conclusion'] = 'failure'
+        self.check(False)
 
     def test_only_trusted_unambiguous_checkout_can_exclude_a_newer_run(self):
         self.two_fork_prs()
