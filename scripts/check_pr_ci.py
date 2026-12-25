@@ -1,6 +1,8 @@
 """Check Rust desktop CI for a reviewed KPOT PR using GitHub metadata and checkout logs."""
 import argparse
+import base64
 import json
+from pathlib import Path
 import re
 import subprocess
 from urllib.parse import urlencode
@@ -8,8 +10,34 @@ from urllib.parse import urlencode
 
 REPO = 'Dudod1n/KPOT'
 WORKFLOW = '.github/workflows/rust.yml'
-JOBS = ('relay', 'rust (ubuntu-22.04)', 'rust (windows-latest)')
-TEST_STEP = 'Run cargo test --workspace --locked'
+RUST_STEPS = (
+    'Run cargo fmt --all --check',
+    'Run python scripts/build_icons.py --check',
+    "Run python -m unittest discover -s tests -p 'test_*.py' -v",
+    'Run cargo clippy --workspace --all-targets --locked -- -D warnings',
+    'Run cargo test --workspace --locked',
+    'Run cargo build --release --bins --locked',
+    'Collect third-party notices',
+)
+JOBS = {
+    'relay': (
+        'Check the aarch64 emulator',
+        'Run cargo test --locked -p krot-udp-proto -p krot-relay --target x86_64-unknown-linux-musl',
+        'Run cargo test --locked -p krot-udp-proto -p krot-relay --target aarch64-unknown-linux-musl',
+        'Build the relay for both architectures',
+    ),
+    'rust (ubuntu-22.04)': RUST_STEPS + (
+        'Run dbus-run-session -- cargo test --locked --test tray_linux -- --ignored',
+        'Run dbus-run-session -- cargo test --locked --lib key_portal -- --ignored',
+    ),
+    'rust (windows-latest)': RUST_STEPS + (
+        'Test capture with the WinDivert driver',
+        'Check both executables restrict static DLL loading to System32',
+        'Fetch the pinned WinDivert files',
+        'Build the installer',
+        'Install, upgrade and remove the installer',
+    ),
+}
 
 
 def get(path):
@@ -49,10 +77,25 @@ def snapshot(number, base_sha, head_sha):
     return source, branch, 'pull_request', pr['merge_commit_sha']
 
 
-def checkout_sha(job_id):
-    # actions/checkout prints the commit directly after this command on Linux and Windows.
+def checkout_sha(job):
+    job_id = job['id']
+    # Checkout and its successor are the first two Run groups in the trusted workflow.
+    following = 'Run rustup toolchain install' if job['name'] == 'relay' else 'Run actions/download-artifact@'
+    labels = []
+    for prefix in ('Run actions/checkout@', following):
+        steps = [step for step in job['steps'] if step['name'].startswith(prefix)]
+        if len(steps) != 1 or steps[0]['status'] != 'completed' or steps[0]['conclusion'] != 'success':
+            raise ValueError(f'Cannot confirm {prefix} for job {job_id}')
+        labels.append(steps[0]['name'].encode())
     log = get(f'actions/jobs/{job_id}/logs')
-    commits = set(re.findall(rb'git(?:\.exe)?"? log -1 --format=%H\r?\n\S+ ([a-f0-9]{40})\r?$', log, re.M))
+    groups = list(re.finditer(rb'^\S+ ##\[group\](Run [^\r\n]+)\r?$', log, re.M))
+    if ([group[1] for group in groups[:2]] != labels
+            or sum(group[1].startswith(b'Run actions/checkout@') for group in groups) != 1):
+        raise ValueError(f'Cannot confirm checkout boundaries for job {job_id}')
+    # actions/checkout prints the commit directly after this command on Linux and Windows.
+    checkout = log[groups[0].end():groups[1].start()]
+    commits = set(re.findall(rb'^\S+ \[command\][^\r\n]*git(?:\.exe")? log -1 --format=%H\r?\n'
+                             rb'\S+ ([a-f0-9]{40})\r?$', checkout, re.M))
     if len(commits) != 1:
         raise ValueError(f'Cannot confirm checkout for job {job_id}')
     return commits.pop().decode('ascii')
@@ -76,12 +119,32 @@ def latest_run(number, head_sha, source, branch, event):
     return max(matching, key=lambda item: item['run_number'])
 
 
+def check_steps(job, url):
+    name = job['name']
+    required = dict.fromkeys(JOBS[name], ['success'])
+    if name != 'relay':
+        # Both SSH steps have the same display name, Linux first and Windows second.
+        required['Run python scripts/check_rust.py -v'] = (
+            ['success', 'skipped'] if name == 'rust (ubuntu-22.04)' else ['skipped', 'success'])
+    for label, expected in required.items():
+        steps = [step for step in job['steps'] if step['name'] == label]
+        if (any(step['status'] != 'completed' for step in steps)
+                or [step['conclusion'] for step in steps] != expected):
+            raise ValueError(f'Unconfirmed step {label} in {name}: {url}')
+
+
 def check_run(run, head_sha, merge_sha):
     expected = merge_sha or head_sha
     run_id, attempt = run['id'], run['run_attempt']
     url = f'https://github.com/{REPO}/actions/runs/{run_id}/attempts/{attempt}'
     if run['status'] != 'completed' or run['conclusion'] != 'success':
         raise ValueError(f"Run {run['conclusion'] or run['status']}: {url}")
+    # A modified workflow can retain the same job and step names but run different commands.
+    workflow = api(f'contents/{WORKFLOW}?ref={expected}')
+    trusted = (Path(__file__).resolve().parents[1] / WORKFLOW).read_bytes()
+    if (workflow['encoding'] != 'base64' or
+            base64.b64decode(workflow['content']).replace(b'\r\n', b'\n') != trusted.replace(b'\r\n', b'\n')):
+        raise ValueError(f'Workflow differs from trusted copy: {url}')
     jobs = api(f'actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100')['jobs']
     results = {}
     for name in JOBS:
@@ -92,13 +155,9 @@ def check_run(run, head_sha, merge_sha):
         if (job['head_sha'] != head_sha or job['run_id'] != run_id or job['run_attempt'] != attempt
                 or job['status'] != 'completed' or job['conclusion'] != 'success'):
             raise ValueError(f'Unconfirmed job {name}: {url}')
-        if name.startswith('rust ('):
-            steps = [step for step in job.get('steps', []) if step['name'] == TEST_STEP]
-            if (len(steps) != 1 or steps[0]['status'] != 'completed'
-                    or steps[0]['conclusion'] != 'success'):
-                raise ValueError(f'Unconfirmed step {TEST_STEP} in {name}: {url}')
+        check_steps(job, url)
         # The event SHA doesn't prove which ref actions/checkout actually built.
-        if checkout_sha(job['id']) != expected:
+        if checkout_sha(job) != expected:
             raise ValueError(f'Wrong checkout in {name}: {url}')
         results[name] = job['conclusion']
     return {'event': run['event'], 'run': url, 'jobs': results, 'tested_sha': expected}

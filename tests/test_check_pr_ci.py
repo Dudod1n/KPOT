@@ -1,4 +1,5 @@
 """Exercise the CLI against recorded shapes of GitHub responses, without network access."""
+import base64
 import contextlib
 import importlib.util
 import io
@@ -15,6 +16,13 @@ ci = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ci)
 
 BASE, HEAD, MERGE, OTHER = (digit * 40 for digit in 'abcd')
+CHECKOUT = 'Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+DOWNLOAD = 'Run actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
+INSTALL = 'Run rustup toolchain install'
+
+
+def step(name, enabled=True):
+    return {'name': name, 'status': 'completed', 'conclusion': 'success' if enabled else 'skipped'}
 
 
 class CheckPrTests(unittest.TestCase):
@@ -34,17 +42,41 @@ class CheckPrTests(unittest.TestCase):
             {'id': i, 'name': name, 'status': 'completed', 'conclusion': 'success',
              'head_sha': HEAD, 'run_id': 42, 'run_attempt': 2}
             for i, name in enumerate(('relay', 'rust (ubuntu-22.04)', 'rust (windows-latest)'), 1)]
+        self.jobs[0]['steps'] = [
+            step(CHECKOUT), step(INSTALL),
+            step('Check the aarch64 emulator'),
+            step('Run cargo test --locked -p krot-udp-proto -p krot-relay --target x86_64-unknown-linux-musl'),
+            step('Run cargo test --locked -p krot-udp-proto -p krot-relay --target aarch64-unknown-linux-musl'),
+            step('Build the relay for both architectures'),
+        ]
         for job in self.jobs[1:]:
+            windows = job['name'] == 'rust (windows-latest)'
             job['steps'] = [
-                {'name': 'Run cargo test --workspace --locked',
-                 'status': 'completed', 'conclusion': 'success'},
-                {'name': 'Platform-specific check', 'status': 'completed', 'conclusion': 'skipped'},
+                step(CHECKOUT), step(DOWNLOAD),
+                step('Run cargo fmt --all --check'),
+                step('Run python scripts/build_icons.py --check'),
+                step("Run python -m unittest discover -s tests -p 'test_*.py' -v"),
+                step('Run cargo clippy --workspace --all-targets --locked -- -D warnings'),
+                step('Run cargo test --workspace --locked'),
+                step('Test capture with the WinDivert driver', windows),
+                step('Run dbus-run-session -- cargo test --locked --test tray_linux -- --ignored', not windows),
+                step('Run dbus-run-session -- cargo test --locked --lib key_portal -- --ignored', not windows),
+                step('Run cargo build --release --bins --locked'),
+                step('Check both executables restrict static DLL loading to System32', windows),
+                step('Collect third-party notices'),
+                step('Run python scripts/check_rust.py -v', not windows),
+                step('Run python scripts/check_rust.py -v', windows),
+                step('Fetch the pinned WinDivert files', windows),
+                step('Build the installer', windows),
+                step('Install, upgrade and remove the installer', windows),
             ]
         self.runs = [self.run]
         self.tip = BASE
         self.ancestor = BASE
         self.parents = [BASE, HEAD]
         self.checkout = {1: HEAD, 2: HEAD, 3: HEAD}
+        self.logs = {}
+        self.workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/rust.yml').read_bytes()
 
     def github(self, path):
         if path == 'pulls/7':
@@ -55,19 +87,27 @@ class CheckPrTests(unittest.TestCase):
             return {'merge_base_commit': {'sha': self.ancestor}}
         if path == f'git/commits/{MERGE}':
             return {'parents': [{'sha': sha} for sha in self.parents]}
+        tested = HEAD if self.run['event'] == 'push' else MERGE
+        if path == f'contents/.github/workflows/rust.yml?ref={tested}':
+            return {'encoding': 'base64', 'content': base64.encodebytes(self.workflow).decode('ascii')}
         if path.startswith('actions/workflows/rust.yml/runs?'):
             return {'workflow_runs': self.runs}
         if path == 'actions/runs/42/attempts/2/jobs?per_page=100':
             return {'jobs': self.jobs}
         self.fail(f'Unexpected API request {path}')
 
+    def job_log(self, job):
+        git = r'"C:\Program Files\Git\bin\git.exe"' if job == 3 else '/usr/bin/git'
+        return [f'##[group]{CHECKOUT}', '##[endgroup]', '##[group]Getting Git version info',
+                '##[endgroup]', f'[command]{git} log -1 --format=%H', self.checkout[job],
+                f'##[group]{INSTALL if job == 1 else DOWNLOAD}']
+
     def get(self, path):
         if path.startswith('actions/jobs/'):
             job = int(path.split('/')[2])
-            command = 'git.exe"' if job == 3 else 'git'
             newline = '\r\n' if job == 3 else '\n'
-            return (f'time {command} log -1 --format=%H{newline}'
-                    f'2026-12-19T10:52:46Z {self.checkout[job]}{newline}').encode()
+            lines = self.logs.get(job, self.job_log(job))
+            return ''.join(f'2026-12-25T14:50:05.0673865Z {line}{newline}' for line in lines).encode()
         return json.dumps(self.github(path)).encode()
 
     def check(self, expected):
@@ -91,6 +131,13 @@ class CheckPrTests(unittest.TestCase):
             with self.subTest(field=field), patch.dict(self.run, {field: OTHER}):
                 self.check(False)
 
+    def test_tested_workflow_must_match_trusted_copy_except_for_crlf(self):
+        self.workflow = self.workflow.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+        self.check(True)
+        self.workflow = self.workflow.replace(b'run: cargo test --workspace --locked',
+                                              b'name: Run cargo test --workspace --locked\r\n        run: true')
+        self.check(False)
+
     def test_push_cannot_build_a_different_ref_than_the_event(self):
         for job in self.checkout:
             with patch.dict(self.checkout, {job: OTHER}):
@@ -98,8 +145,28 @@ class CheckPrTests(unittest.TestCase):
 
     def test_conflicting_checkouts_in_one_job_are_ambiguous(self):
         for job in self.checkout:
-            with patch.dict(self.checkout, {job: HEAD + '\ntime git log -1 --format=%H\ntime ' + OTHER}):
+            lines = self.job_log(job)
+            lines[-1:-1] = [lines[-3], OTHER]
+            with patch.dict(self.logs, {job: lines}):
                 self.check(False)
+
+    def test_git_log_in_another_step_cannot_prove_checkout(self):
+        for job in self.checkout:
+            lines = self.job_log(job)
+            command, sha, following = lines[-3:]
+            for outside in ([command, sha] + lines[:-3] + [following],
+                            lines[:-3] + [following, command, sha]):
+                with self.subTest(job=job), patch.dict(self.logs, {job: outside}):
+                    self.check(False)
+            with patch.dict(self.logs, {job: lines + [command, OTHER]}):
+                self.check(True)
+
+    def test_missing_checkout_boundaries_cannot_prove_checkout(self):
+        for job in self.checkout:
+            lines = self.job_log(job)
+            for incomplete in (lines[1:], lines[:-1], lines + lines):
+                with self.subTest(job=job), patch.dict(self.logs, {job: incomplete}):
+                    self.check(False)
 
     def test_fork_with_empty_pr_list_requires_the_exact_merge(self):
         self.pr['head']['repo'] = {'full_name': 'contributor/KPOT'}
@@ -122,13 +189,26 @@ class CheckPrTests(unittest.TestCase):
                 with self.subTest(job=job['name'], field=field), patch.dict(job, {field: value}):
                     self.check(False)
 
-    def test_each_rust_job_requires_one_successful_workspace_test_step(self):
+    def test_each_required_step_must_succeed_exactly_once(self):
+        for job in self.jobs:
+            steps = job['steps']
+            for i, required in enumerate(steps):
+                if required['conclusion'] == 'skipped':
+                    continue
+                for replacement in ([], [required, required], [dict(required, conclusion='skipped')],
+                                    [dict(required, status='in_progress')]):
+                    changed = steps[:i] + replacement + steps[i + 1:]
+                    with (self.subTest(job=job['name'], step=required['name'], replacement=replacement),
+                          patch.dict(job, steps=changed)):
+                        self.check(False)
+
+    def test_ssh_check_must_run_on_the_correct_platform(self):
         for job in self.jobs[1:]:
-            step = job['steps'][0]
-            for steps in ([], [dict(step, conclusion='skipped')], [step, step],
-                          [dict(step, status='in_progress')], [dict(step, name=step['name'] + ' -v')]):
-                with self.subTest(job=job['name'], steps=steps), patch.dict(job, steps=steps):
-                    self.check(False)
+            linux, windows = [s for s in job['steps'] if s['name'] == 'Run python scripts/check_rust.py -v']
+            linux['conclusion'], windows['conclusion'] = windows['conclusion'], linux['conclusion']
+            with self.subTest(job=job['name']):
+                self.check(False)
+            linux['conclusion'], windows['conclusion'] = windows['conclusion'], linux['conclusion']
 
     def test_stale_review_and_conflicts(self):
         for change in ({'mergeable': False}, {'mergeable': None}, {'draft': True}, {'state': 'closed'},
