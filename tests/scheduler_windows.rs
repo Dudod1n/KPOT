@@ -444,33 +444,6 @@ fn the_elevated_task_definition_and_the_autostart_status_need_no_user_environmen
 const FILTERED_ADMIN: &str = r#"
 param($Program, $Config, $Sid, [switch]$Elevated)
 $ErrorActionPreference = 'Stop'
-$done = Join-Path $PSScriptRoot 'done'
-if (-not $Program) {
-    $name = $env:KROT_TEST_TASK
-    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" "{1}" "{2}" "{3}" -Elevated' -f $PSCommandPath, $env:KROT_TEST_PROGRAM, $env:KROT_TEST_CONFIG, $env:KROT_TEST_SID
-    $action = New-ScheduledTaskAction -Execute "$PSHOME\powershell.exe" -Argument $arguments -WorkingDirectory $PSScriptRoot
-    $user = "$env:COMPUTERNAME\$env:KROT_TEST_USER"
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 90)
-    Register-ScheduledTask -TaskName $name -Action $action -User $user -Password $env:KROT_TEST_PASSWORD -RunLevel Highest -Settings $settings | Out-Null
-    try {
-        Start-ScheduledTask -TaskName $name
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        # The script writes done before PowerShell exits. Wait for the scheduler as well.
-        while (-not (Test-Path -LiteralPath $done) -or (Get-ScheduledTask -TaskName $name).State -ne 'Ready') {
-            if ($timer.Elapsed.TotalSeconds -gt 95) {
-                $result = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
-                throw "Elevated administrator task did not finish (LastTaskResult=$result)"
-            }
-            Start-Sleep -Milliseconds 200
-        }
-    } catch {
-        Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
-        throw
-    }
-    Unregister-ScheduledTask -TaskName $name -Confirm:$false
-    return
-}
-
 try {
     $env:TEMP = $env:TMP = $PSScriptRoot
     Add-Type -Name Token -Namespace Krot -MemberDefinition @'
@@ -506,10 +479,92 @@ public static extern bool GetTokenInformation(System.IntPtr token, int info, out
     }
 } catch {
     [IO.File]::WriteAllText("$PSScriptRoot\error", $_.ToString())
-} finally {
-    if ($Elevated) { [IO.File]::WriteAllText($done, '') }
 }
 "#;
+
+/// Task Scheduler can keep the temporary user's hive loaded even after the task exits.
+/// Run only enable with a batch logon, without LOGON_WITH_PROFILE.
+fn enable_as_batch_user(workspace: &Workspace, script: &Path, config: &Path) {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        Security::{LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, LogonUserW},
+        System::Threading::{
+            CREATE_NO_WINDOW, CreateProcessWithTokenW, GetExitCodeProcess, PROCESS_INFORMATION,
+            STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+        },
+    };
+
+    let user = &workspace.user;
+    assert!(matches!(user.account, Account::Administrator));
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let name = wide(&user.name);
+    let password = wide(&user.password);
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let application = wide(powershell.to_str().unwrap());
+    let directory = wide(config.parent().unwrap().to_str().unwrap());
+    let mut command = wide(&format!(
+        r#"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{}" "{}" "{}" "{}" -Elevated"#,
+        script.display(),
+        workspace.program.display(),
+        config.display(),
+        user.sid
+    ));
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    let mut token = null_mut();
+    let check = |ok: i32, api: &str| {
+        assert!(ok != 0, "{api}: {}", std::io::Error::last_os_error());
+    };
+    // SAFETY: All strings are NUL-terminated and the command line is writable.
+    // Each successful call transfers its new handles to OwnedHandle exactly once.
+    unsafe {
+        check(
+            LogonUserW(
+                name.as_ptr(),
+                windows_sys::core::w!("."),
+                password.as_ptr(),
+                LOGON32_LOGON_BATCH,
+                LOGON32_PROVIDER_DEFAULT,
+                &mut token,
+            ),
+            "LogonUserW",
+        );
+        let token = OwnedHandle::from_raw_handle(token);
+        check(
+            CreateProcessWithTokenW(
+                token.as_raw_handle(),
+                0,
+                application.as_ptr(),
+                command.as_mut_ptr(),
+                CREATE_NO_WINDOW,
+                null(),
+                directory.as_ptr(),
+                &startup,
+                &mut info,
+            ),
+            "CreateProcessWithTokenW",
+        );
+        let process = OwnedHandle::from_raw_handle(info.hProcess);
+        drop(OwnedHandle::from_raw_handle(info.hThread));
+        drop(token);
+        let handle = process.as_raw_handle();
+        let wait = WaitForSingleObject(handle, 90_000);
+        if wait != WAIT_OBJECT_0 {
+            TerminateProcess(handle, 1);
+            WaitForSingleObject(handle, 5_000);
+            panic!("Waiting for elevated enable failed (wait={wait})");
+        }
+        let mut code = 0;
+        check(GetExitCodeProcess(handle, &mut code), "GetExitCodeProcess");
+        assert_eq!(code, 0, "PowerShell failed during elevated enable");
+    }
+}
 
 #[test]
 fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_it_behind() {
@@ -547,22 +602,7 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
 
     let script = directory.join("filtered.ps1");
     fs::write(&script, FILTERED_ADMIN).unwrap();
-    let output = powershell(
-        directory,
-        "filtered.ps1",
-        &workspace.user.name,
-        &[
-            ("KROT_TEST_PASSWORD", workspace.user.password.as_ref()),
-            (
-                "KROT_TEST_TASK",
-                format!("{}-enable", name(&config)).as_ref(),
-            ),
-            ("KROT_TEST_PROGRAM", workspace.program.as_os_str()),
-            ("KROT_TEST_CONFIG", config.as_os_str()),
-            ("KROT_TEST_SID", workspace.user.sid.as_ref()),
-        ],
-    );
-    assert!(output.status.success(), "{}", combined(&output));
+    enable_as_batch_user(&workspace, &script, &config);
     if let Ok(error) = fs::read_to_string(directory.join("error")) {
         panic!("{error}");
     }
@@ -682,24 +722,12 @@ $failed = @()
 $user = Get-LocalUser -Name $name -ErrorAction SilentlyContinue
 if ($user) {
     $sid = $user.SID.Value
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    while ($timer.Elapsed.TotalSeconds -lt 60) {
-        $userProfile = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
-        if (-not $userProfile) { break }
-        if (-not $userProfile.Loaded) {
-            try { $userProfile | Remove-CimInstance -ErrorAction Stop; break } catch {
-                # Windows may still be releasing the profile.
-            }
-        }
-        Start-Sleep -Seconds 1
+    for ($i = 0; $i -lt 30; $i++) {
+        $profiles = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
+        if ($profiles.Count -eq 0) { break }
+        try { $profiles | Remove-CimInstance -ErrorAction Stop; break } catch { Start-Sleep -Seconds 1 }
     }
-    $userProfile = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
-    if ($userProfile) {
-        $processes = Get-Process -IncludeUserName -ErrorAction SilentlyContinue |
-            Where-Object UserName -eq "$env:COMPUTERNAME\$name" |
-            Select-Object -ExpandProperty ProcessName -Unique
-        $failed += "profile of $name (Loaded=$($userProfile.Loaded) refCount=$($userProfile.refCount) processes=$($processes -join ','))"
-    }
+    if (@(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'").Count -gt 0) { $failed += "profile of $name" }
     try { Remove-LocalUser -Name $name -ErrorAction Stop } catch { $failed += "account ${name}: $_" }
 }
 $policy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
