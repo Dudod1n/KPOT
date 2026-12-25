@@ -212,6 +212,9 @@ class CheckPrTests(unittest.TestCase):
         self.fork()
         self.run['pull_requests'] = [{'number': number, 'head': {'sha': HEAD}} for number in (7, 8)]
         self.check(True)
+        stale = {'number': 7, 'head': {'sha': OTHER}}
+        with patch.dict(self.run, pull_requests=self.run['pull_requests'] + [stale]):
+            self.check(False)
         self.refs[1] = 8
         self.check(False)
 
@@ -220,6 +223,21 @@ class CheckPrTests(unittest.TestCase):
         self.assertEqual(self.check(True)['tested_sha'], MERGE)
         self.checkout[2] = HEAD
         self.check(False)
+
+    def test_selected_pr_can_be_verified_with_one_download_per_job_log(self):
+        self.fork()
+        downloaded = set()
+        get = self.get
+
+        def download_once(path):
+            if path.endswith('/logs'):
+                if path in downloaded:
+                    raise OSError('Log no longer available')
+                downloaded.add(path)
+            return get(path)
+
+        self.get = download_once
+        self.check(True)
 
     def two_fork_prs(self, jobs=(1,)):
         self.fork()
@@ -251,6 +269,18 @@ class CheckPrTests(unittest.TestCase):
         del self.refs[4]
         self.assertIn('/43/attempts/2', self.check(False)['error'])
 
+    def test_associations_cannot_hide_a_newer_failed_checkout_of_our_pr(self):
+        self.two_fork_prs((2,))
+        self.runs[1]['conclusion'] = 'failure'
+        self.other_jobs[0]['conclusion'] = 'failure'
+        self.refs[5], self.checkout[5] = 7, MERGE
+        other = {'number': 8, 'head': {'sha': HEAD}}
+        stale = {'number': 7, 'head': {'sha': OTHER}}
+        for associations in ([other], [stale], [other, stale]):
+            with self.subTest(associations=associations):
+                self.runs[1]['pull_requests'] = associations
+                self.assertIn('/43/attempts/2', self.check(False)['error'])
+
     def test_newer_attempt_needs_consistent_checkout_evidence_to_exclude_it(self):
         self.two_fork_prs((2, 3))
         with patch.dict(self.refs, {6: 7}):
@@ -277,12 +307,30 @@ class CheckPrTests(unittest.TestCase):
         self.runs[1]['conclusion'] = 'failure'
         self.other_jobs[0]['conclusion'] = 'failure'
         self.other_jobs[0]['steps'][3]['conclusion'] = 'failure'
-        self.other_jobs.append({'name': 'rust', 'conclusion': 'skipped', 'steps': []})
+        self.other_jobs.append(dict(self.other_jobs[0], id=5, name='rust', conclusion='skipped',
+                                    runner_id=0, runner_name='', steps=[]))
         self.assertIn('/42/attempts/2', self.check(True)['run'])
+        with patch.dict(self.other_jobs[1], runner_id=123):
+            self.check(False)
         self.refs[4] = 7
         self.assertIn('/43/attempts/2', self.check(False)['error'])
         del self.refs[4]
         self.check(False)
+
+    def test_windows_cancelled_before_runner_assignment_has_no_checkout(self):
+        self.two_fork_prs((1, 2, 3))
+        self.runs[1]['conclusion'] = 'cancelled'
+        windows = self.other_jobs[2]
+        windows.update(conclusion='cancelled', runner_id=None, runner_name=None, steps=[])
+        self.assertIn('/42/attempts/2', self.check(True)['run'])
+        for change in ({'runner_id': 123}, {'runner_name': 'runner'}, {'status': 'queued'}, {'name': 'unknown'},
+                       {'conclusion': 'failure'}, {'steps': [step(CHECKOUT)]}, {'run_attempt': 1}):
+            with self.subTest(change=change), patch.dict(windows, change):
+                self.check(False)
+        self.refs.update({4: 7, 5: 7})
+        self.checkout.update({4: MERGE, 5: MERGE})
+        self.runs[1]['conclusion'] = 'success'
+        self.assertIn('/43/attempts/2', self.check(False)['error'])
 
     def test_only_checkout_must_succeed_to_identify_another_pr(self):
         self.two_fork_prs()

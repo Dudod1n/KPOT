@@ -82,7 +82,8 @@ import tempfile
 with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, "index"))
     git = ["git", "-c", "core.fsmonitor=false", "-c", "core.sparseCheckout=false",
-           "-c", "core.splitIndex=false", "-c", "core.trustctime=true"]
+           "-c", "core.splitIndex=false", "-c", "core.trustctime=true",
+           "-c", "core.ignoreCase=false", "-c", "diff.autoRefreshIndex=true"]
     subprocess.run([*git, "read-tree", "HEAD"], env=env, check=True)
     subprocess.run([*git, "diff", "--quiet", "--no-ext-diff", "--no-textconv",
                     "--ignore-submodules=none", "HEAD", "--"], env=env, check=True)
@@ -95,7 +96,7 @@ PY
 
 ```sh
 git -c core.fsmonitor=false ls-files -v
-git -c core.fsmonitor=false status --porcelain --untracked-files=normal
+git -c core.fsmonitor=false -c core.ignoreCase=false -c core.untrackedCache=false status --porcelain --untracked-files=normal
 git merge-base --is-ancestor "$FULL_SHA" HEAD
 git diff --no-relative --no-renames --name-status "$FULL_SHA" HEAD
 ```
@@ -136,7 +137,14 @@ SSH и обращения к фоновому процессу выполняю�
 3. До удаления на GitHub проверьте локальное состояние. При расхождении или недоступности любого дерева сохраните ветку и данные.
    - Если локальная ветка существует, она должна указывать на `$head`. По `git worktree list --porcelain` убедитесь, что ветка не занята в другом дереве. Проверьте также незавершённые `rebase` и `bisect` во всех деревьях, включая `detached HEAD`. Если операция затрагивает эту ветку или определить ветку нельзя, остановитесь.
    - Если дерево задачи существует, сверьте его путь и убедитесь, что оно не используется и не заблокировано. В нём должны совпадать `git branch --show-current` с `$branch` и `git rev-parse HEAD` с `$head`.
-   - В дереве задачи проверьте `git -c core.fsmonitor=false ls-files -v`. При метке `S` или любой строчной букве в начале записи остановитесь. Флаги `skip-worktree` и `assume-unchanged` могут скрывать изменения. Вывод `git -c core.fsmonitor=false -c core.untrackedCache=false status --short --ignored --untracked-files=all` должен быть пустым.
+   - В дереве задачи проверьте `git -c core.fsmonitor=false ls-files -v`. При метке `S` или любой строчной букве в начале записи остановитесь. Флаги `skip-worktree` и `assume-unchanged` могут скрывать изменения.
+   - Проверьте также игнорируемые файлы и различия в регистре имён. Обе команды должны завершиться успешно с пустым выводом.
+
+     ```sh
+     git -c core.fsmonitor=false -c core.ignoreCase=false -c core.untrackedCache=false status --short --ignored --untracked-files=all
+     git -c core.fsmonitor=false -c core.ignoreCase=false -c core.untrackedCache=false ls-files --others
+     ```
+
    - В том же дереве выполните [сверку файлов с HEAD](#сверка-файлов-с-head). Если дерево уже удалено, пропустите проверки его содержимого.
 4. Проверьте точную ссылку `refs/heads/$branch` через `git ls-remote --heads origin`. При другом SHA остановитесь. Если запрос успешно подтвердил отсутствие ветки, переходите к шагу 5. При совпадении SHA выполните `git push --no-follow-tags --force-with-lease="refs/heads/$branch:$head" origin ":refs/heads/$branch"`. Это удаление одной ветки с проверкой SHA на сервере. Повторным запросом подтвердите её отсутствие.
 5. Повторите шаг 3 перед локальной очисткой. Из основного рабочего дерева удалите оставшееся дерево задачи командой `git worktree remove` для проверенного пути без `--force`. Удалите локальную ветку задачи, только если она свободна во всех рабочих деревьях и по-прежнему указывает на `$head`. Проверьте результат через `git branch --list` и `git worktree list`. Сообщите владельцу, что удалено, что уже отсутствовало и что сохранено.
