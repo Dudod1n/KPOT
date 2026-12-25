@@ -439,6 +439,155 @@ fn the_elevated_task_definition_and_the_autostart_status_need_no_user_environmen
     assert!(!run_key(&config));
 }
 
+/// A batch logon (S4U) needs neither a password nor an interactive desktop on the runner.
+/// The scheduled instance verifies its own token before starting either command.
+const FILTERED_ADMIN: &str = r#"
+param($Program, $Config, $Sid)
+$ErrorActionPreference = 'Stop'
+$done = Join-Path $PSScriptRoot 'done'
+if (-not $Program) {
+    $name = $env:KROT_TEST_TASK
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" "{1}" "{2}" "{3}"' -f $PSCommandPath, $env:KROT_TEST_PROGRAM, $env:KROT_TEST_CONFIG, $env:KROT_TEST_SID
+    $action = New-ScheduledTaskAction -Execute "$PSHOME\powershell.exe" -Argument $arguments
+    $principal = New-ScheduledTaskPrincipal -UserId $env:KROT_TEST_SID -LogonType S4U -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 90)
+    Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Settings $settings | Out-Null
+    try {
+        Start-ScheduledTask -TaskName $name
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-Path -LiteralPath $done)) {
+            if ($timer.Elapsed.TotalSeconds -gt 95) {
+                $result = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
+                throw "Filtered administrator task did not finish (LastTaskResult=$result)"
+            }
+            Start-Sleep -Milliseconds 200
+        }
+    } finally {
+        Stop-ScheduledTask -TaskName $name
+    }
+    return
+}
+
+try {
+    Add-Type -Name Token -Namespace Krot -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError=true)]
+public static extern bool GetTokenInformation(System.IntPtr token, int info, out int value, int size, out int length);
+'@
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    $type = $length = 0
+    # TokenElevationType (18) must be TokenElevationTypeLimited (3).
+    if (-not [Krot.Token]::GetTokenInformation($identity.Token, 18, [ref]$type, 4, [ref]$length)) {
+        throw 'GetTokenInformation failed'
+    }
+    if ($identity.User.Value -ne $Sid -or $type -ne 3 -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "Expected the same administrator with a filtered token (same SID=$($identity.User.Value -eq $Sid), TokenElevationType=$type)"
+    }
+    foreach ($action in 'status', 'disable') {
+        $start = [Diagnostics.ProcessStartInfo]::new($Program, ('--config "{0}" elevation {1}' -f $Config, $action))
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+        $start.StandardOutputEncoding = $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+        $process = [Diagnostics.Process]::Start($start)
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(30000)) {
+            $process.Kill()
+            [IO.File]::WriteAllText("$PSScriptRoot\$action", 'Timed out')
+            continue
+        }
+        [IO.File]::WriteAllText("$PSScriptRoot\$action", "$($process.ExitCode)`n$($stdout.Result)$($stderr.Result)")
+    }
+} catch {
+    [IO.File]::WriteAllText("$PSScriptRoot\error", $_.ToString())
+} finally {
+    [IO.File]::WriteAllText($done, '')
+}
+"#;
+
+#[test]
+fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_it_behind() {
+    use std::{fs, io::Write};
+    if !ci() {
+        return;
+    }
+    let _turn = ACCOUNTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(tasks::elevated(), "The CI runner runs as an administrator");
+    let policy = Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+            "/v",
+            "EnableLUA",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        policy.status.success() && combined(&policy).split_whitespace().last() == Some("0x1"),
+        "Expected EnableLUA=1: {}",
+        combined(&policy)
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = store(temp.path().join("config.json"));
+    let cleanup = Cleanup(vec![name(&config)]);
+    let divert = prefix(&config, "divert");
+    let (ok, printed) = cli(&config, &["elevation", "enable"]);
+    assert!(ok && printed.contains("включён"), "{printed}");
+    let before = listed(&divert);
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(tasks::remembering(&config));
+
+    fs::write(temp.path().join("filtered.ps1"), FILTERED_ADMIN).unwrap();
+    let output = powershell(
+        temp.path(),
+        "filtered.ps1",
+        "",
+        &[
+            (
+                "KROT_TEST_TASK",
+                format!("{}-filtered", name(&config)).as_ref(),
+            ),
+            ("KROT_TEST_PROGRAM", env!("CARGO_BIN_EXE_krot-cli").as_ref()),
+            ("KROT_TEST_CONFIG", config.as_os_str()),
+            ("KROT_TEST_SID", tasks::user_sid().unwrap().as_ref()),
+        ],
+    );
+    assert!(output.status.success(), "{}", combined(&output));
+    if let Ok(error) = fs::read_to_string(temp.path().join("error")) {
+        panic!("{error}");
+    }
+    let status = fs::read_to_string(temp.path().join("status")).unwrap();
+    let disable = fs::read_to_string(temp.path().join("disable")).unwrap();
+    let after = listed(&divert);
+    let remembered = tasks::remembering(&config);
+    let report = format!(
+        "EnableLUA=1, same SID, TokenElevationTypeLimited\nstatus: {status}\ndisable: {disable}\nDivert tasks after disable: {}, remembered: {remembered}",
+        after.len()
+    );
+    // Keep both answers in the CI log even when libtest hides a passing test's output.
+    writeln!(std::io::stderr(), "Scheduler #143: {report}").unwrap();
+    assert!(
+        status.starts_with("0\n") && status.contains("включён"),
+        "{report}"
+    );
+    if disable.starts_with("0\n") {
+        assert!(
+            disable.contains("выключен") && after.is_empty() && !remembered,
+            "{report}"
+        );
+    } else {
+        assert!(
+            disable.contains("задани") && after == before && remembered,
+            "{report}"
+        );
+    }
+    drop(cleanup);
+    assert!(listed(&format!("\\{}-", name(&config))).is_empty());
+}
+
 /// PowerShell scripts for the standard user's account; values come in environment variables.
 const SCRIPTS: [(&str, &str); 4] = [
     (
