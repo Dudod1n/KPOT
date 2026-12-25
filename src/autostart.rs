@@ -506,7 +506,6 @@ pub fn set_enabled(path: &Path, enabled: bool) -> Result<()> {
     let (path, name) = registration(path)?;
     #[cfg(windows)]
     {
-        crate::tasks::debug_144("read Run");
         let existing = registry::value(&name)?;
         ensure!(
             existing
@@ -515,7 +514,6 @@ pub fn set_enabled(path: &Path, enabled: bool) -> Result<()> {
             "Запись автозапуска принадлежит другой программе; она не изменена."
         );
         if enabled {
-            crate::tasks::debug_144("register logon");
             // A logon task starts without Explorer's startup delay; the Run key stays a fallback.
             // An elevated КРОТ registers no task: the user's own КРОТ might not delete it later.
             if !crate::tasks::elevated()
@@ -539,7 +537,6 @@ pub fn set_enabled(path: &Path, enabled: bool) -> Result<()> {
             {
                 return Err(error);
             }
-            crate::tasks::debug_144("fallback to Run");
             let command = windows_command(&launch_command(&path)?);
             ensure!(
                 command.encode_utf16().count() <= 260,
@@ -547,7 +544,6 @@ pub fn set_enabled(path: &Path, enabled: bool) -> Result<()> {
             );
             registry::set(&name, Some(&command))?;
         } else {
-            crate::tasks::debug_144("disable logon");
             if existing.is_some() {
                 registry::set(&name, None)?;
             }
@@ -560,7 +556,6 @@ pub fn set_enabled(path: &Path, enabled: bool) -> Result<()> {
                 return Err(error);
             }
         }
-        crate::tasks::debug_144("set_enabled completed");
         Ok(())
     }
     #[cfg(target_os = "linux")]

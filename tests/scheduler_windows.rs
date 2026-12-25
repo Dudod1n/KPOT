@@ -686,10 +686,8 @@ try {
     exit 200
 }
 $null = $process.Handle
-$timeout = if ($env:KROT_TEST_ARGUMENTS -like '*"autostart"*') { 30000 } else { 120000 }
-if (-not $process.WaitForExit($timeout)) {
+if (-not $process.WaitForExit(120000)) {
     $process.Kill()
-    $null = $process.WaitForExit(5000)
     exit 201
 }
 exit $process.ExitCode
@@ -897,16 +895,8 @@ impl StandardUser {
             ],
         );
         let code = output.status.code();
-        let trace_path = directory.join("krot-ci-debug-144.log");
-        if cfg!(debug_assertions)
-            && let Ok(trace) = std::fs::read_to_string(&trace_path)
-        {
-            eprint!("{trace}");
-            std::fs::remove_file(trace_path).unwrap();
-        }
-        assert_ne!(code, Some(201), "Standard user process timed out");
         assert!(
-            !matches!(code, Some(200) | None),
+            !matches!(code, Some(200 | 201) | None),
             "{} did not run as the standard user (code {code:?}): {}",
             program.display(),
             combined(&output)
@@ -1183,17 +1173,18 @@ fn a_standard_user_reports_an_elevated_logon_task_without_hanging_or_adding_run(
     };
     let original = definition();
     for action in ["enable", "disable"] {
-        if cfg!(debug_assertions) {
-            std::fs::write(
-                config.parent().unwrap().join("krot-ci-debug-144.log"),
-                format!("[DEBUG-144] {action}\n"),
-            )
-            .unwrap();
-        }
+        eprintln!("Checking autostart {action} with elevation denied");
+        let start = Instant::now();
         let (ok, printed) = workspace.krot(&["autostart", action]);
+        let elapsed = start.elapsed();
         assert!(
-            !ok && printed.contains("задани"),
-            "{action}: expected a task error"
+            elapsed < Duration::from_secs(30),
+            "autostart {action} took {elapsed:?}"
+        );
+        assert!(!ok, "autostart {action} unexpectedly succeeded");
+        assert!(
+            printed.contains("задани"),
+            "autostart {action} failed without mentioning the task"
         );
         assert!(!user.run_key(config), "{action}: unexpected Run entry");
         assert_eq!(listed(&logon), names);
