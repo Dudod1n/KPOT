@@ -81,7 +81,7 @@ git diff --no-relative --no-renames --name-status "$FULL_SHA" HEAD
 
 Требуются пустой вывод `status`, успешный `merge-base` и непустой `diff` только со статусом `M` для одного или обоих файлов `tests/autostart_windows.rs` и `tests/scheduler_windows.rs`.
 
-Для ускоренного прогона на Linux должны быть уже установлены таргет Rust `x86_64-pc-windows-gnu` и инструменты `x86_64-w64-mingw32-gcc`, `x86_64-w64-mingw32-ar`, `x86_64-w64-mingw32-windres`. Используйте прежние `CARGO_TARGET_DIR` и `KROT_RELAY_DIR` с обеими сборками relay при `KROT_REQUIRE_RELAY=1`. Если любое условие не выполнено, проведите полный локальный прогон без установки дополнительных инструментов.
+Для ускоренного прогона на Linux должны быть уже установлены таргет Rust `x86_64-pc-windows-gnu` и рабочий комплект MinGW-w64. Минимальный набор инструментов включает `x86_64-w64-mingw32-gcc`, `x86_64-w64-mingw32-ar`, `x86_64-w64-mingw32-windres` и `x86_64-w64-mingw32-dlltool`. Используйте прежние `CARGO_TARGET_DIR` и `KROT_RELAY_DIR` с обеими сборками relay при `KROT_REQUIRE_RELAY=1`. Если комплект неполон или любое другое условие не выполнено, сразу проведите полный локальный прогон без установки дополнительных инструментов.
 
 ```sh
 cargo fmt --all --check
