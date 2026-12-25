@@ -455,16 +455,19 @@ if (-not $Program) {
     try {
         Start-ScheduledTask -TaskName $name
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        while (-not (Test-Path -LiteralPath $done)) {
+        # The script writes done before PowerShell exits. Wait for the scheduler as well.
+        while (-not (Test-Path -LiteralPath $done) -or (Get-ScheduledTask -TaskName $name).State -ne 'Ready') {
             if ($timer.Elapsed.TotalSeconds -gt 95) {
                 $result = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
                 throw "Elevated administrator task did not finish (LastTaskResult=$result)"
             }
             Start-Sleep -Milliseconds 200
         }
-    } finally {
-        Stop-ScheduledTask -TaskName $name
+    } catch {
+        Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+        throw
     }
+    Unregister-ScheduledTask -TaskName $name -Confirm:$false
     return
 }
 
@@ -656,7 +659,9 @@ Write-Output "sid=$($user.SID.Value)"
 try {
     $password = ConvertTo-SecureString $env:KROT_TEST_PASSWORD -AsPlainText -Force
     $credential = New-Object System.Management.Automation.PSCredential ("$env:COMPUTERNAME\$env:KROT_TEST_USER", $password)
-    $process = Start-Process -FilePath $env:KROT_TEST_PROGRAM -ArgumentList $env:KROT_TEST_ARGUMENTS -Credential $credential -LoadUserProfile -WorkingDirectory $env:KROT_TEST_DIRECTORY -RedirectStandardOutput $env:KROT_TEST_STDOUT -RedirectStandardError $env:KROT_TEST_STDERR -PassThru
+    # Only the standard-user tests need the profile for the Run key.
+    $loadProfile = $env:KROT_TEST_ADMIN -ne '1'
+    $process = Start-Process -FilePath $env:KROT_TEST_PROGRAM -ArgumentList $env:KROT_TEST_ARGUMENTS -Credential $credential -LoadUserProfile:$loadProfile -WorkingDirectory $env:KROT_TEST_DIRECTORY -RedirectStandardOutput $env:KROT_TEST_STDOUT -RedirectStandardError $env:KROT_TEST_STDERR -PassThru
 } catch {
     [Console]::Error.WriteLine($_)
     exit 200
@@ -677,12 +682,24 @@ $failed = @()
 $user = Get-LocalUser -Name $name -ErrorAction SilentlyContinue
 if ($user) {
     $sid = $user.SID.Value
-    for ($i = 0; $i -lt 30; $i++) {
-        $profiles = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
-        if ($profiles.Count -eq 0) { break }
-        try { $profiles | Remove-CimInstance -ErrorAction Stop; break } catch { Start-Sleep -Seconds 1 }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($timer.Elapsed.TotalSeconds -lt 60) {
+        $userProfile = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
+        if (-not $userProfile) { break }
+        if (-not $userProfile.Loaded) {
+            try { $userProfile | Remove-CimInstance -ErrorAction Stop; break } catch {
+                # Windows may still be releasing the profile.
+            }
+        }
+        Start-Sleep -Seconds 1
     }
-    if (@(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'").Count -gt 0) { $failed += "profile of $name" }
+    $userProfile = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
+    if ($userProfile) {
+        $processes = Get-Process -IncludeUserName -ErrorAction SilentlyContinue |
+            Where-Object UserName -eq "$env:COMPUTERNAME\$name" |
+            Select-Object -ExpandProperty ProcessName -Unique
+        $failed += "profile of $name (Loaded=$($userProfile.Loaded) refCount=$($userProfile.refCount) processes=$($processes -join ','))"
+    }
     try { Remove-LocalUser -Name $name -ErrorAction Stop } catch { $failed += "account ${name}: $_" }
 }
 $policy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
@@ -739,10 +756,20 @@ enum Account {
     Administrator,
 }
 
+impl Account {
+    fn admin_flag(&self) -> &'static OsStr {
+        match self {
+            Self::Standard => "0".as_ref(),
+            Self::Administrator => "1".as_ref(),
+        }
+    }
+}
+
 /// A temporary local account with a password made for this run only.
 /// Dropping it ends its processes, removes its profile with its `Run` key and the account,
 /// and restores the UAC policy. It never panics, like [`Cleanup`].
 struct StandardUser {
+    account: Account,
     name: String,
     password: String,
     sid: String,
@@ -757,6 +784,7 @@ static ACCOUNTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 impl StandardUser {
     fn create(account: Account) -> Self {
         let mut user = StandardUser {
+            account,
             name: format!("krot{}", hex::encode(rand::random::<[u8; 4]>())),
             // Upper and lower case letters, digits and a symbol satisfy the password policy.
             password: format!("Kr0t!{}", hex::encode(rand::random::<[u8; 16]>())),
@@ -767,17 +795,13 @@ impl StandardUser {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         };
-        let admin = match account {
-            Account::Standard => "0",
-            Account::Administrator => "1",
-        };
         let output = powershell(
             user.scripts.path(),
             "create.ps1",
             &user.name,
             &[
                 ("KROT_TEST_PASSWORD", user.password.as_ref()),
-                ("KROT_TEST_ADMIN", admin.as_ref()),
+                ("KROT_TEST_ADMIN", user.account.admin_flag()),
             ],
         );
         for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -821,6 +845,7 @@ impl StandardUser {
             &self.name,
             &[
                 ("KROT_TEST_PASSWORD", self.password.as_ref()),
+                ("KROT_TEST_ADMIN", self.account.admin_flag()),
                 ("KROT_TEST_PROGRAM", program.as_os_str()),
                 ("KROT_TEST_ARGUMENTS", arguments.as_ref()),
                 ("KROT_TEST_DIRECTORY", directory.as_os_str()),
