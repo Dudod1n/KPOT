@@ -1,8 +1,8 @@
 #![cfg(windows)]
 //! Tasks of the Windows Task Scheduler through the real `schtasks.exe`.
 //!
-//! The tests change the system scheduler, the user's `Run` key and, for the part that runs as a
-//! standard user, the local accounts and the UAC policy, so they run only with `CI=true`: the
+//! The tests change the system scheduler, the user's `Run` key, local accounts and, for the part
+//! that runs as a standard user, the UAC policy, so they run only with `CI=true`: the
 //! hosted runner is a disposable administrator account. Elsewhere they are skipped and leave
 //! the user's tasks alone.
 use krot::{
@@ -439,17 +439,17 @@ fn the_elevated_task_definition_and_the_autostart_status_need_no_user_environmen
     assert!(!run_key(&config));
 }
 
-/// A batch logon (S4U) needs neither a password nor an interactive desktop on the runner.
-/// The scheduled instance verifies its own token before starting either command.
+/// A batch logon need not give a split token. Use it only for enable, then sign the same
+/// local administrator in with Start-Process -Credential for status and disable.
 const FILTERED_ADMIN: &str = r#"
-param($Program, $Config, $Sid)
+param($Program, $Config, $Sid, [switch]$Elevated)
 $ErrorActionPreference = 'Stop'
 $done = Join-Path $PSScriptRoot 'done'
 if (-not $Program) {
     $name = $env:KROT_TEST_TASK
-    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" "{1}" "{2}" "{3}"' -f $PSCommandPath, $env:KROT_TEST_PROGRAM, $env:KROT_TEST_CONFIG, $env:KROT_TEST_SID
-    $action = New-ScheduledTaskAction -Execute "$PSHOME\powershell.exe" -Argument $arguments
-    $principal = New-ScheduledTaskPrincipal -UserId $env:KROT_TEST_SID -LogonType S4U -RunLevel Limited
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" "{1}" "{2}" "{3}" -Elevated' -f $PSCommandPath, $env:KROT_TEST_PROGRAM, $env:KROT_TEST_CONFIG, $env:KROT_TEST_SID
+    $action = New-ScheduledTaskAction -Execute "$PSHOME\powershell.exe" -Argument $arguments -WorkingDirectory $PSScriptRoot
+    $principal = New-ScheduledTaskPrincipal -UserId $env:KROT_TEST_SID -LogonType S4U -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 90)
     Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Settings $settings | Out-Null
     try {
@@ -458,7 +458,7 @@ if (-not $Program) {
         while (-not (Test-Path -LiteralPath $done)) {
             if ($timer.Elapsed.TotalSeconds -gt 95) {
                 $result = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
-                throw "Filtered administrator task did not finish (LastTaskResult=$result)"
+                throw "Elevated administrator task did not finish (LastTaskResult=$result)"
             }
             Start-Sleep -Milliseconds 200
         }
@@ -469,6 +469,7 @@ if (-not $Program) {
 }
 
 try {
+    $env:TEMP = $env:TMP = $PSScriptRoot
     Add-Type -Name Token -Namespace Krot -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError=true)]
 public static extern bool GetTokenInformation(System.IntPtr token, int info, out int value, int size, out int length);
@@ -476,14 +477,16 @@ public static extern bool GetTokenInformation(System.IntPtr token, int info, out
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
     $type = $length = 0
-    # TokenElevationType (18) must be TokenElevationTypeLimited (3).
+    # For the interactive logon, TokenElevationType (18) must be TokenElevationTypeLimited (3).
     if (-not [Krot.Token]::GetTokenInformation($identity.Token, 18, [ref]$type, 4, [ref]$length)) {
         throw 'GetTokenInformation failed'
     }
-    if ($identity.User.Value -ne $Sid -or $type -ne 3 -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw "Expected the same administrator with a filtered token (same SID=$($identity.User.Value -eq $Sid), TokenElevationType=$type)"
+    $admin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($identity.User.Value -ne $Sid -or $admin -ne $Elevated.IsPresent -or (-not $Elevated -and $type -ne 3)) {
+        throw "Unexpected token (expected elevated=$Elevated, same SID=$($identity.User.Value -eq $Sid), admin=$admin, TokenElevationType=$type)"
     }
-    foreach ($action in 'status', 'disable') {
+    $actions = if ($Elevated) { 'enable' } else { 'status', 'disable' }
+    foreach ($action in $actions) {
         $start = [Diagnostics.ProcessStartInfo]::new($Program, ('--config "{0}" elevation {1}' -f $Config, $action))
         $start.UseShellExecute = $false
         $start.RedirectStandardOutput = $start.RedirectStandardError = $true
@@ -501,7 +504,7 @@ public static extern bool GetTokenInformation(System.IntPtr token, int info, out
 } catch {
     [IO.File]::WriteAllText("$PSScriptRoot\error", $_.ToString())
 } finally {
-    [IO.File]::WriteAllText($done, '')
+    if ($Elevated) { [IO.File]::WriteAllText($done, '') }
 }
 "#;
 
@@ -511,9 +514,11 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
     if !ci() {
         return;
     }
-    let _turn = ACCOUNTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(
+        std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+        Ok("github-hosted"),
+        "Creating a local administrator requires a disposable hosted runner"
+    );
     assert!(tasks::elevated(), "The CI runner runs as an administrator");
     let policy = Command::new("reg.exe")
         .args([
@@ -530,45 +535,82 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
         combined(&policy)
     );
 
-    let temp = tempfile::tempdir().unwrap();
-    let config = store(temp.path().join("config.json"));
+    let workspace = Workspace::create(Account::Administrator);
+    let config = store(workspace.config.clone());
+    let directory = config.parent().unwrap();
     let cleanup = Cleanup(vec![name(&config)]);
+    let all = format!("\\{}-", name(&config));
     let divert = prefix(&config, "divert");
-    let (ok, printed) = cli(&config, &["elevation", "enable"]);
-    assert!(ok && printed.contains("включён"), "{printed}");
-    let before = listed(&divert);
-    assert_eq!(before.len(), 1, "{before:?}");
-    assert!(tasks::remembering(&config));
 
-    fs::write(temp.path().join("filtered.ps1"), FILTERED_ADMIN).unwrap();
+    let script = directory.join("filtered.ps1");
+    fs::write(&script, FILTERED_ADMIN).unwrap();
     let output = powershell(
-        temp.path(),
+        directory,
         "filtered.ps1",
         "",
         &[
             (
                 "KROT_TEST_TASK",
-                format!("{}-filtered", name(&config)).as_ref(),
+                format!("{}-enable", name(&config)).as_ref(),
             ),
-            ("KROT_TEST_PROGRAM", env!("CARGO_BIN_EXE_krot-cli").as_ref()),
+            ("KROT_TEST_PROGRAM", workspace.program.as_os_str()),
             ("KROT_TEST_CONFIG", config.as_os_str()),
-            ("KROT_TEST_SID", tasks::user_sid().unwrap().as_ref()),
+            ("KROT_TEST_SID", workspace.user.sid.as_ref()),
         ],
     );
     assert!(output.status.success(), "{}", combined(&output));
-    if let Ok(error) = fs::read_to_string(temp.path().join("error")) {
+    if let Ok(error) = fs::read_to_string(directory.join("error")) {
         panic!("{error}");
     }
-    let status = fs::read_to_string(temp.path().join("status")).unwrap();
-    let disable = fs::read_to_string(temp.path().join("disable")).unwrap();
+    let enable = fs::read_to_string(directory.join("enable")).unwrap();
+    assert!(
+        enable.starts_with("0\n") && enable.contains("включён"),
+        "{enable}"
+    );
+    let before = listed(&divert);
+    let remembered_before = tasks::remembering(&config);
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(remembered_before);
+
+    let (ok, printed) = workspace.user.run(
+        directory,
+        Path::new("powershell.exe"),
+        &[
+            "-NoProfile".as_ref(),
+            "-NonInteractive".as_ref(),
+            "-ExecutionPolicy".as_ref(),
+            "Bypass".as_ref(),
+            "-File".as_ref(),
+            script.as_os_str(),
+            workspace.program.as_os_str(),
+            config.as_os_str(),
+            workspace.user.sid.as_ref(),
+        ],
+    );
+    let error = fs::read_to_string(directory.join("error")).ok();
+    let status = fs::read_to_string(directory.join("status")).unwrap_or_default();
+    let disable = fs::read_to_string(directory.join("disable")).unwrap_or_default();
     let after = listed(&divert);
     let remembered = tasks::remembering(&config);
     let report = format!(
-        "EnableLUA=1, same SID, TokenElevationTypeLimited\nstatus: {status}\ndisable: {disable}\nDivert tasks after disable: {}, remembered: {remembered}",
+        "EnableLUA=1, same SID, TokenElevationTypeLimited\nenable: {enable}\n\
+         Divert tasks before status: {}, remembered: {remembered_before}\n\
+         status: {status}\ndisable: {disable}\n\
+         Divert tasks after disable: {}, remembered: {remembered}",
+        before.len(),
         after.len()
     );
     // Keep both answers in the CI log even when libtest hides a passing test's output.
-    writeln!(std::io::stderr(), "Scheduler #143: {report}").unwrap();
+    if ok && error.is_none() {
+        writeln!(std::io::stderr(), "Scheduler #143: {report}").unwrap();
+    }
+    drop(cleanup);
+    workspace.remove();
+    assert!(listed(&all).is_empty());
+    assert!(ok, "{printed}");
+    if let Some(error) = error {
+        panic!("{error}");
+    }
     assert!(
         status.starts_with("0\n") && status.contains("включён"),
         "{report}"
@@ -584,25 +626,26 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
             "{report}"
         );
     }
-    drop(cleanup);
-    assert!(listed(&format!("\\{}-", name(&config))).is_empty());
 }
 
-/// PowerShell scripts for the standard user's account; values come in environment variables.
+/// PowerShell scripts for the temporary account. Values come in environment variables.
 const SCRIPTS: [(&str, &str); 4] = [
     (
         "create.ps1",
         r#"$ErrorActionPreference = 'Stop'
-$policy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
-$values = Get-ItemProperty -Path $policy
-[Console]::Error.WriteLine("EnableLUA=$($values.EnableLUA) ConsentPromptBehaviorUser=$($values.ConsentPromptBehaviorUser)")
-$consent = if ($null -eq $values.ConsentPromptBehaviorUser) { 'absent' } else { [string]$values.ConsentPromptBehaviorUser }
-Write-Output "consent=$consent"
-# Elevation requests of standard users are denied at once: nobody would answer a prompt.
-Set-ItemProperty -Path $policy -Name ConsentPromptBehaviorUser -Value 0 -Type DWord
+if ($env:KROT_TEST_ADMIN -ne '1') {
+    $policy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    $values = Get-ItemProperty -Path $policy
+    [Console]::Error.WriteLine("EnableLUA=$($values.EnableLUA) ConsentPromptBehaviorUser=$($values.ConsentPromptBehaviorUser)")
+    $consent = if ($null -eq $values.ConsentPromptBehaviorUser) { 'absent' } else { [string]$values.ConsentPromptBehaviorUser }
+    Write-Output "consent=$consent"
+    # Elevation requests of standard users are denied at once: nobody would answer a prompt.
+    Set-ItemProperty -Path $policy -Name ConsentPromptBehaviorUser -Value 0 -Type DWord
+}
 $password = ConvertTo-SecureString $env:KROT_TEST_PASSWORD -AsPlainText -Force
 $user = New-LocalUser -Name $env:KROT_TEST_USER -Password $password -PasswordNeverExpires -AccountNeverExpires -Description 'KROT scheduler test'
 Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user
+if ($env:KROT_TEST_ADMIN -eq '1') { Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $user }
 Write-Output "sid=$($user.SID.Value)"
 "#,
     ),
@@ -690,7 +733,12 @@ fn powershell(scripts: &Path, script: &str, user: &str, environment: &[(&str, &O
         .expect("powershell.exe starts")
 }
 
-/// A local account without administrator rights, with a password made for this run only.
+enum Account {
+    Standard,
+    Administrator,
+}
+
+/// A temporary local account with a password made for this run only.
 /// Dropping it ends its processes, removes its profile with its `Run` key and the account,
 /// and restores the UAC policy. It never panics, like [`Cleanup`].
 struct StandardUser {
@@ -699,14 +747,14 @@ struct StandardUser {
     sid: String,
     consent: Option<String>,
     scripts: tempfile::TempDir,
-    /// One test user at a time: each saves and restores the UAC policy.
+    /// One test user at a time: standard-user tests change the UAC policy.
     _turn: std::sync::MutexGuard<'static, ()>,
 }
 
 static ACCOUNTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl StandardUser {
-    fn create() -> Self {
+    fn create(account: Account) -> Self {
         let mut user = StandardUser {
             name: format!("krot{}", hex::encode(rand::random::<[u8; 4]>())),
             // Upper and lower case letters, digits and a symbol satisfy the password policy.
@@ -718,11 +766,18 @@ impl StandardUser {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         };
+        let admin = match account {
+            Account::Standard => "0",
+            Account::Administrator => "1",
+        };
         let output = powershell(
             user.scripts.path(),
             "create.ps1",
             &user.name,
-            &[("KROT_TEST_PASSWORD", user.password.as_ref())],
+            &[
+                ("KROT_TEST_PASSWORD", user.password.as_ref()),
+                ("KROT_TEST_ADMIN", admin.as_ref()),
+            ],
         );
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             if let Some(consent) = line.strip_prefix("consent=") {
@@ -775,7 +830,7 @@ impl StandardUser {
         let code = output.status.code();
         assert!(
             !matches!(code, Some(200 | 201) | None),
-            "{} did not run as the standard user (code {code:?}): {}",
+            "{} did not run as the test user (code {code:?}): {}",
             program.display(),
             combined(&output)
         );
@@ -877,7 +932,7 @@ fn register_elevated(directory: &Path, task: &str, xml: &str) {
     std::fs::remove_file(path).unwrap();
 }
 
-/// A standard user with a directory on the system drive that it may use, holding a copy of
+/// A temporary user with a directory on the system drive that it may use, holding a copy of
 /// krot-cli and a configuration path: the build directory and the administrator's profile
 /// are closed to other accounts.
 struct Workspace {
@@ -888,8 +943,8 @@ struct Workspace {
 }
 
 impl Workspace {
-    fn create() -> Self {
-        let user = StandardUser::create();
+    fn create(account: Account) -> Self {
+        let user = StandardUser::create(account);
         let drive = PathBuf::from(format!("{}\\", std::env::var("SystemDrive").unwrap()));
         let shared = tempfile::Builder::new()
             .prefix("krot-test-")
@@ -944,7 +999,7 @@ fn a_standard_user_turns_autostart_on_and_off_through_its_own_logon_task() {
         return;
     }
     assert!(tasks::elevated(), "The CI runner runs as an administrator");
-    let workspace = Workspace::create();
+    let workspace = Workspace::create(Account::Standard);
     let config = workspace.config.clone();
     let cleanup = Cleanup(vec![name(&config)]);
     let logon = prefix(&config, "logon");
@@ -986,7 +1041,7 @@ fn a_standard_user_keeps_the_choice_and_reports_tasks_that_an_elevated_process_r
         return;
     }
     assert!(tasks::elevated(), "The CI runner runs as an administrator");
-    let workspace = Workspace::create();
+    let workspace = Workspace::create(Account::Standard);
     let (user, program, config) = (&workspace.user, &workspace.program, &workspace.config);
     let cleanup = Cleanup(vec![name(config)]);
     let divert = prefix(config, "divert");
