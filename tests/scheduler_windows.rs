@@ -1096,47 +1096,114 @@ fn a_standard_user_turns_autostart_on_and_off_through_its_own_logon_task() {
     workspace.remove();
 }
 
-/// Expected behaviour that Windows does not give yet: a task that an elevated process
-/// registered is not visible to the user's own processes at all (the root folder of the Task
-/// Scheduler lets users only add tasks, and the task's file belongs to administrators), so
-/// `elevation status` and `elevation disable` report "off" while the task stays.
+/// Only report known answers. An unexpected diagnostic may include account or path details.
+fn elevation_answer(printed: &str) -> &'static str {
+    if printed.contains("Права запомнятся") {
+        "Права запомнятся при следующем подтверждении"
+    } else if printed.contains("включён") || printed.contains("включен") {
+        "включён"
+    } else if printed.contains("выключен") {
+        "выключен"
+    } else if printed.contains("учётн") || printed.contains("владельц") {
+        "ограничение по учётной записи"
+    } else {
+        "неизвестный ответ"
+    }
+}
+
 #[test]
-#[ignore = "an elevated process's tasks are invisible to the standard user: Dudod1n/KPOT#125"]
-fn a_standard_user_keeps_the_choice_and_reports_tasks_that_an_elevated_process_registered() {
+fn a_standard_user_cannot_take_over_or_clear_the_administrators_elevation_choice() {
+    use std::{fs, io::Write};
     if !ci() {
         return;
     }
     assert!(tasks::elevated(), "The CI runner runs as an administrator");
     let workspace = Workspace::create(Account::Standard);
-    let (user, program, config) = (&workspace.user, &workspace.program, &workspace.config);
-    let cleanup = Cleanup(vec![name(config)]);
-    let divert = prefix(config, "divert");
+    let (user, program) = (&workspace.user, &workspace.program);
+    assert!(tasks::user_sid().unwrap() != user.sid);
+    let other = workspace.config.with_file_name("reregistered.json");
+    let cleanup = Cleanup(vec![name(&workspace.config), name(&other)]);
+    let mut failures = Vec::new();
+    for (reregister, config) in [(false, &workspace.config), (true, &other)] {
+        let admin = |action| krot(program, config, &["elevation", action], &[]);
+        let (ok, printed) = admin("enable");
+        assert!(
+            ok && printed.contains("включён"),
+            "Administrator enable failed"
+        );
+        let divert = prefix(config, "divert");
+        let names = listed(&divert);
+        assert_eq!(names.len(), 1);
+        let marker = Store::new(config).unwrap().sidecar(".elevation-on");
+        let choice = fs::read(&marker).unwrap(); // Older versions wrote an empty file.
 
-    // An elevated КРОТ remembered the rights in a task of the user.
-    let (ok, printed) = krot(program, config, &["elevation", "enable"], &[]);
-    assert!(ok && printed.contains("включён"), "{printed}");
-    let names = listed(&divert);
-    assert_eq!(names.len(), 1, "{names:?}");
-    let arguments = format!("--config \"{}\" divert", config.display());
-    register_elevated(
-        user.scripts.path(),
-        &names[0],
-        &task_xml(&user.sid, program, &arguments, false),
-    );
-    let (ok, printed) = workspace.krot(&["elevation", "status"]);
-    assert!(ok && printed.contains("включён"), "{printed}");
-
-    // Windows refuses to delete the task and denies the elevation request: turning
-    // remembering off fails and keeps the choice, so the status still tells the truth.
-    let (ok, printed) = workspace.krot(&["elevation", "disable"]);
-    assert!(!ok, "{printed}");
-    assert!(printed.contains("задани"), "{printed}");
-    assert_eq!(listed(&divert), names);
-    assert!(tasks::remembering(config), "{printed}");
+        // First exercise the unmodified task. Only the original #125 reproduction
+        // substitutes the standard user's SID in a task registered by the administrator.
+        if reregister {
+            let arguments = format!("--config \"{}\" divert", config.display());
+            register_elevated(
+                user.scripts.path(),
+                &names[0],
+                &task_xml(&user.sid, program, &arguments, false),
+            );
+        }
+        let definition = || {
+            let output = schtasks(&["/query", "/tn", &names[0], "/xml"]);
+            (output.status.success() && !output.stdout.is_empty()).then_some(output.stdout)
+        };
+        let original = definition().expect("Administrator can read Divert");
+        let before = admin("status");
+        writeln!(
+            std::io::stderr(),
+            "Scheduler #125: reregister={reregister}, different accounts, elevated admin enable={}, \
+             status={} (ok={}), Divert=1, marker present (empty={})",
+            elevation_answer(&printed),
+            elevation_answer(&before.1),
+            before.0,
+            choice.is_empty()
+        )
+        .unwrap();
+        for action in ["status", "disable", "enable"] {
+            let (ok, printed) = user.krot(program, config, &["elevation", action]);
+            let answer = elevation_answer(&printed);
+            let tasks = listed(&divert);
+            let same_task = tasks == names && definition().as_ref() == Some(&original);
+            let marker_state = match fs::read(&marker) {
+                Ok(bytes) if bytes == choice => "unchanged",
+                Ok(_) => "changed",
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+                Err(_) => "unreadable",
+            };
+            let after = admin("status");
+            writeln!(
+                std::io::stderr(),
+                "Scheduler #125: reregister={reregister}, standard user {action}={answer} (ok={ok}), \
+                 admin status={} (ok={}), Divert={} (unchanged={same_task}), \
+                 marker={marker_state}",
+                elevation_answer(&after.1),
+                after.0,
+                tasks.len()
+            )
+            .unwrap();
+            let expected = match action {
+                "status" => answer == "ограничение по учётной записи",
+                _ => !ok,
+            };
+            if !expected || !same_task || marker_state != "unchanged" || after != before {
+                failures.push((reregister, action));
+            }
+        }
+    }
 
     drop(cleanup);
-    assert!(listed(&format!("\\{}-", name(config))).is_empty());
+    for config in [&workspace.config, &other] {
+        assert!(listed(&prefix(config, "divert")).is_empty());
+    }
     workspace.remove();
+    assert!(
+        failures.is_empty(),
+        "Failed (reregister, action): {failures:?}"
+    );
 }
 
 #[test]
