@@ -34,6 +34,8 @@ class CheckPrTests(unittest.TestCase):
         }
         self.run = {
             'id': 42, 'run_number': 5, 'run_attempt': 2, 'path': '.github/workflows/rust.yml',
+            'created_at': '2026-12-25T14:00:00Z', 'run_started_at': '2026-12-25T14:10:00Z',
+            'updated_at': '2026-12-25T14:20:00Z',
             'head_sha': HEAD, 'head_branch': 'test/example', 'event': 'push',
             'head_repository': {'full_name': 'Dudod1n/KPOT'},
             'status': 'completed', 'conclusion': 'success',
@@ -71,12 +73,14 @@ class CheckPrTests(unittest.TestCase):
                 step('Install, upgrade and remove the installer', windows),
             ]
         self.runs = [self.run]
+        self.total_count = None
         self.tip = BASE
         self.ancestor = BASE
         self.parents = [BASE, HEAD]
         self.checkout = {1: HEAD, 2: HEAD, 3: HEAD}
         self.logs = {}
         self.workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/rust.yml').read_bytes()
+        self.other_workflow = self.workflow
 
     def github(self, path):
         if path == 'pulls/7':
@@ -90,17 +94,22 @@ class CheckPrTests(unittest.TestCase):
         tested = HEAD if self.run['event'] == 'push' else MERGE
         if path == f'contents/.github/workflows/rust.yml?ref={tested}':
             return {'encoding': 'base64', 'content': base64.encodebytes(self.workflow).decode('ascii')}
+        if path == f'contents/.github/workflows/rust.yml?ref={OTHER}':
+            return {'encoding': 'base64', 'content': base64.encodebytes(self.other_workflow).decode('ascii')}
         if path.startswith('actions/workflows/rust.yml/runs?'):
-            return {'workflow_runs': self.runs}
+            total = len(self.runs) if self.total_count is None else self.total_count
+            return {'workflow_runs': self.runs, 'total_count': total}
         if path == 'actions/runs/42/attempts/2/jobs?per_page=100':
             return {'jobs': self.jobs}
+        if path == 'actions/runs/43/attempts/1/jobs?per_page=100':
+            return {'jobs': [dict(self.jobs[0], id=4, run_id=43, run_attempt=1)]}
         self.fail(f'Unexpected API request {path}')
 
     def job_log(self, job):
         git = r'"C:\Program Files\Git\bin\git.exe"' if job == 3 else '/usr/bin/git'
         return [f'##[group]{CHECKOUT}', '##[endgroup]', '##[group]Getting Git version info',
                 '##[endgroup]', f'[command]{git} log -1 --format=%H', self.checkout[job],
-                f'##[group]{INSTALL if job == 1 else DOWNLOAD}']
+                f'##[group]{INSTALL if job in (1, 4) else DOWNLOAD}']
 
     def get(self, path):
         if path.startswith('actions/jobs/'):
@@ -168,19 +177,77 @@ class CheckPrTests(unittest.TestCase):
                 with self.subTest(job=job), patch.dict(self.logs, {job: incomplete}):
                     self.check(False)
 
-    def test_fork_with_empty_pr_list_requires_the_exact_merge(self):
+    def fork(self):
         self.pr['head']['repo'] = {'full_name': 'contributor/KPOT'}
         self.run.update(event='pull_request', head_repository=self.pr['head']['repo'], pull_requests=[])
         self.checkout = dict.fromkeys(self.checkout, MERGE)
+
+    def test_fork_with_empty_pr_list_requires_the_exact_merge(self):
+        self.fork()
         self.assertEqual(self.check(True)['tested_sha'], MERGE)
         self.checkout[2] = HEAD
         self.check(False)
 
+    def two_fork_prs(self):
+        self.fork()
+        self.runs.append(dict(self.run, id=43, run_number=6, run_attempt=1,
+                              run_started_at='2026-12-25T14:30:00Z', updated_at='2026-12-25T14:35:00Z'))
+        self.checkout[4] = OTHER
+        for job, number in ((1, 7), (4, 8)):
+            self.logs[job] = self.job_log(job)
+            ref = f'refs/remotes/pull/{number}/merge'
+            self.logs[job].insert(-3, f'[command]/usr/bin/git checkout --progress --force {ref}')
+
+    def test_newer_run_for_another_fork_pr_does_not_hide_the_reviewed_merge(self):
+        self.two_fork_prs()
+        self.assertIn('/42/attempts/2', self.check(True)['run'])
+        self.runs[1]['run_started_at'] = self.run['run_started_at']
+        self.assertIn('/42/attempts/2', self.check(True)['run'])
+
+    def test_only_trusted_unambiguous_checkout_can_exclude_a_newer_run(self):
+        self.two_fork_prs()
+        lines = self.logs[4]
+        before, command, after = lines[:-4], lines[-4], lines[-3:]
+        same_pr = command.replace('/8/', '/7/')
+        for log in (lines[1:], lines[:-1], before + after + [command],
+                    before + [same_pr] + after, before + [same_pr, command] + after,
+                    before + [command + '/extra'] + after, before + ['unrelated ' + command] + after):
+            with self.subTest(log=log), patch.dict(self.logs, {4: log}):
+                self.check(False)
+        self.other_workflow = b'changed'
+        self.assertIn('Workflow differs', self.check(False)['error'])
+
     def test_newer_incomplete_or_failed_run_supersedes_success(self):
         for state in (None, 'cancelled', 'failure', 'skipped'):
-            self.runs = [self.run, dict(self.run, run_number=6, conclusion=state,
+            self.runs = [self.run, dict(self.run, id=43, run_number=6, conclusion=state,
+                                        run_started_at='2026-12-25T14:30:00Z', updated_at='2026-12-25T14:35:00Z',
                                         status='completed' if state else 'in_progress')]
             self.check(False)
+
+    def test_rerunning_an_older_run_supersedes_a_higher_run_number(self):
+        rerun = dict(self.run, id=41, run_number=4, run_attempt=2, created_at='2026-12-25T13:00:00Z',
+                     run_started_at='2026-12-25T14:30:00Z', updated_at='2026-12-25T14:35:00Z')
+        for status, conclusion in (('completed', 'failure'), ('in_progress', None), ('queued', None)):
+            with self.subTest(status=status):
+                self.runs = [self.run, dict(rerun, status=status, conclusion=conclusion)]
+                self.assertIn('/41/attempts/2', self.check(False)['error'])
+
+    def test_ambiguous_attempt_order_cannot_confirm_success(self):
+        older = dict(self.run, id=41, run_number=4, conclusion='failure')
+        for change in ({}, {'run_started_at': '2026-12-25T14:01:00Z', 'updated_at': '2026-12-25T14:35:00Z'},
+                       {'run_started_at': None}, {'created_at': '2026-12-25T14:40:00Z'}):
+            with self.subTest(change=change):
+                self.runs = [self.run, dict(older, **change)]
+                self.check(False)
+
+    def test_pending_rerun_with_an_old_start_time_cannot_confirm_success(self):
+        self.runs.append(dict(self.run, id=41, run_number=4, status='queued', conclusion=None,
+                              run_started_at='2026-12-25T14:01:00Z', updated_at='2026-12-25T14:15:00Z'))
+        self.check(False)
+
+    def test_incomplete_run_list_cannot_confirm_success(self):
+        self.total_count = 101
+        self.check(False)
 
     def test_each_required_job_must_succeed_in_the_same_attempt(self):
         for job in self.jobs:
@@ -238,6 +305,18 @@ class CheckPrTests(unittest.TestCase):
             return github(path)
 
         self.github = rerun
+        self.assertIn('CI changed', self.check(False)['error'])
+
+    def test_change_in_fork_run_list_during_checkout_invalidates_result(self):
+        self.two_fork_prs()
+        get = self.get
+
+        def remove_run(path):
+            if path == 'actions/jobs/3/logs':
+                self.runs = [self.run]
+            return get(path)
+
+        self.get = remove_run
         self.assertIn('CI changed', self.check(False)['error'])
 
     def test_missing_checkout_evidence_does_not_expose_the_log(self):

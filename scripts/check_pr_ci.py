@@ -1,6 +1,7 @@
 """Check Rust desktop CI for a reviewed KPOT PR using GitHub metadata and checkout logs."""
 import argparse
 import base64
+from datetime import datetime
 import json
 from pathlib import Path
 import re
@@ -77,7 +78,7 @@ def snapshot(number, base_sha, head_sha):
     return source, branch, 'pull_request', pr['merge_commit_sha']
 
 
-def checkout_sha(job):
+def checkout_evidence(job):
     job_id = job['id']
     # Checkout and its successor are the first two Run groups in the trusted workflow.
     following = 'Run rustup toolchain install' if job['name'] == 'relay' else 'Run actions/download-artifact@'
@@ -98,12 +99,36 @@ def checkout_sha(job):
                              rb'\S+ ([a-f0-9]{40})\r?$', checkout, re.M))
     if len(commits) != 1:
         raise ValueError(f'Cannot confirm checkout for job {job_id}')
-    return commits.pop().decode('ascii')
+    return commits.pop().decode('ascii'), checkout
 
 
-def latest_run(number, head_sha, source, branch, event):
-    query = urlencode({'event': event, 'head_sha': head_sha, 'branch': branch})
-    runs = api(f'actions/workflows/rust.yml/runs?{query}')['workflow_runs']
+def checkout_pr(run):
+    job = checked_job(run_jobs(run), run, 'relay')
+    sha, checkout = checkout_evidence(job)
+    check_workflow(sha, run_url(run))
+    pr = re.search(rb'^\S+ \[command\]/usr/bin/git checkout --progress --force '
+                   rb'refs/remotes/pull/([1-9][0-9]*)/merge\r?$', checkout, re.M)
+    refs = set(re.findall(rb"(?:^|[\s:'])refs/remotes/pull/([^\s']+)", checkout))
+    if not pr or refs != {pr[1] + b'/merge'}:
+        raise ValueError(f'Cannot confirm PR checkout: {run_url(run)}')
+    return int(pr[1])
+
+
+def attempt_times(run):
+    # A rerun keeps the original run_number and created_at.
+    created, started, updated = (datetime.strptime(run[key], '%Y-%m-%dT%H:%M:%SZ')
+                                 for key in ('created_at', 'run_started_at', 'updated_at'))
+    if not created <= started <= updated or run['run_attempt'] < 1:
+        raise ValueError('Invalid CI attempt metadata')
+    return started, updated
+
+
+def matching_runs(number, head_sha, source, branch, event):
+    query = urlencode({'event': event, 'head_sha': head_sha, 'branch': branch, 'per_page': 100})
+    page = api(f'actions/workflows/rust.yml/runs?{query}')
+    runs = page['workflow_runs']
+    if page['total_count'] != len(runs):
+        raise ValueError('Incomplete CI run list')
     matching = [run for run in runs
                 if run['path'] == WORKFLOW and run['event'] == event
                 and run['head_sha'] == head_sha and run['head_branch'] == branch
@@ -114,9 +139,26 @@ def latest_run(number, head_sha, source, branch, event):
         matching = [run for run in matching if not run['pull_requests'] or any(
             pr['number'] == number and pr['head']['sha'] == head_sha
             for pr in run['pull_requests'])]
-    if not matching:
+    return sorted(matching, key=lambda run: run['id'])
+
+
+def latest_run(matching, number, event):
+    attempts = [(attempt_times(run), run) for run in matching]
+    attempts.sort(key=lambda item: item[0], reverse=True)
+    latest = None
+    for (started, updated), run in attempts:
+        # A queued rerun may still carry an earlier start time.
+        if latest and run['status'] == 'completed' and started < latest_start and updated < latest_update:
+            continue
+        if event == 'pull_request' and len(matching) > 1 and not run['pull_requests']:
+            if checkout_pr(run) != number:
+                continue
+        if latest:
+            raise ValueError('Ambiguous CI attempt order')
+        latest, latest_start, latest_update = run, started, updated
+    if not latest:
         raise ValueError(f'No matching Rust desktop {event} run')
-    return max(matching, key=lambda item: item['run_number'])
+    return latest
 
 
 def check_steps(job, url):
@@ -133,31 +175,49 @@ def check_steps(job, url):
             raise ValueError(f'Unconfirmed step {label} in {name}: {url}')
 
 
-def check_run(run, head_sha, merge_sha):
-    expected = merge_sha or head_sha
-    run_id, attempt = run['id'], run['run_attempt']
-    url = f'https://github.com/{REPO}/actions/runs/{run_id}/attempts/{attempt}'
-    if run['status'] != 'completed' or run['conclusion'] != 'success':
-        raise ValueError(f"Run {run['conclusion'] or run['status']}: {url}")
+def check_workflow(expected, url):
     # A modified workflow can retain the same job and step names but run different commands.
     workflow = api(f'contents/{WORKFLOW}?ref={expected}')
     trusted = (Path(__file__).resolve().parents[1] / WORKFLOW).read_bytes()
     if (workflow['encoding'] != 'base64' or
             base64.b64decode(workflow['content']).replace(b'\r\n', b'\n') != trusted.replace(b'\r\n', b'\n')):
         raise ValueError(f'Workflow differs from trusted copy: {url}')
-    jobs = api(f'actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100')['jobs']
+
+
+def run_url(run):
+    return f"https://github.com/{REPO}/actions/runs/{run['id']}/attempts/{run['run_attempt']}"
+
+
+def run_jobs(run):
+    return api(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")['jobs']
+
+
+def checked_job(jobs, run, name):
+    found = [job for job in jobs if job['name'] == name]
+    if len(found) != 1:
+        raise ValueError(f'Missing or duplicate job {name}: {run_url(run)}')
+    job = found[0]
+    if (job['head_sha'] != run['head_sha'] or job['run_id'] != run['id']
+            or job['run_attempt'] != run['run_attempt']
+            or job['status'] != 'completed' or job['conclusion'] != 'success'):
+        raise ValueError(f'Unconfirmed job {name}: {run_url(run)}')
+    return job
+
+
+def check_run(run, head_sha, merge_sha):
+    expected = merge_sha or head_sha
+    url = run_url(run)
+    if run['status'] != 'completed' or run['conclusion'] != 'success':
+        raise ValueError(f"Run {run['conclusion'] or run['status']}: {url}")
+    check_workflow(expected, url)
+    jobs = run_jobs(run)
     results = {}
     for name in JOBS:
-        found = [job for job in jobs if job['name'] == name]
-        if len(found) != 1:
-            raise ValueError(f'Missing or duplicate job {name}: {url}')
-        job = found[0]
-        if (job['head_sha'] != head_sha or job['run_id'] != run_id or job['run_attempt'] != attempt
-                or job['status'] != 'completed' or job['conclusion'] != 'success'):
-            raise ValueError(f'Unconfirmed job {name}: {url}')
+        job = checked_job(jobs, run, name)
         check_steps(job, url)
         # The event SHA doesn't prove which ref actions/checkout actually built.
-        if checkout_sha(job) != expected:
+        sha, _ = checkout_evidence(job)
+        if sha != expected:
             raise ValueError(f'Wrong checkout in {name}: {url}')
         results[name] = job['conclusion']
     return {'event': run['event'], 'run': url, 'jobs': results, 'tested_sha': expected}
@@ -175,10 +235,11 @@ def verify(number, base_sha, head_sha):
         merge = api(f'git/commits/{merge_sha}')
         if [parent['sha'] for parent in merge['parents']] != [base_sha, head_sha]:
             raise ValueError('Test merge does not match the reviewed base and HEAD')
-    run = latest_run(number, head_sha, source, branch, event)
+    runs = matching_runs(number, head_sha, source, branch, event)
+    run = latest_run(runs, number, event)
     result = check_run(run, head_sha, merge_sha)
-    latest = latest_run(number, head_sha, source, branch, event)
-    if (run['id'], run['run_attempt']) != (latest['id'], latest['run_attempt']):
+    # Recheck all candidates, including attempts excluded by their checkout logs.
+    if matching_runs(number, head_sha, source, branch, event) != runs:
         raise ValueError('CI changed during verification')
     if snapshot(number, base_sha, head_sha) != before:
         raise ValueError('PR changed during verification')
