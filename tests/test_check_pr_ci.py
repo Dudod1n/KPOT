@@ -90,6 +90,11 @@ class CheckPrTests(unittest.TestCase):
             with patch.dict(self.checkout, {job: OTHER}):
                 self.check(False)
 
+    def test_conflicting_checkouts_in_one_job_are_ambiguous(self):
+        for job in self.checkout:
+            with patch.dict(self.checkout, {job: HEAD + '\ntime git log -1 --format=%H\ntime ' + OTHER}):
+                self.check(False)
+
     def test_fork_with_empty_pr_list_requires_the_exact_merge(self):
         self.pr['head']['repo'] = {'full_name': 'contributor/KPOT'}
         self.run.update(event='pull_request', head_repository=self.pr['head']['repo'], pull_requests=[])

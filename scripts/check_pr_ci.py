@@ -51,10 +51,10 @@ def snapshot(number, base_sha, head_sha):
 def checkout_sha(job_id):
     # actions/checkout prints the commit directly after this command on Linux and Windows.
     log = get(f'actions/jobs/{job_id}/logs')
-    match = re.search(rb'git(?:\.exe")? log -1 --format=%H\r?\n\S+ ([a-f0-9]{40})\r?$', log, re.M)
-    if not match:
+    commits = set(re.findall(rb'git(?:\.exe)?"? log -1 --format=%H\r?\n\S+ ([a-f0-9]{40})\r?$', log, re.M))
+    if len(commits) != 1:
         raise ValueError(f'Cannot confirm checkout for job {job_id}')
-    return match[1].decode('ascii')
+    return commits.pop().decode('ascii')
 
 
 def latest_run(number, head_sha, source, branch, event):
