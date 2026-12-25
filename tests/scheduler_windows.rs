@@ -439,60 +439,86 @@ fn the_elevated_task_definition_and_the_autostart_status_need_no_user_environmen
     assert!(!run_key(&config));
 }
 
-/// A batch logon need not give a split token. Use it only for enable, then sign the same
-/// local administrator in interactively for status and disable.
-const FILTERED_ADMIN: &str = r#"
-param($Program, $Config, $Sid, [switch]$Elevated)
-$ErrorActionPreference = 'Stop'
-try {
-    $env:TEMP = $env:TMP = $PSScriptRoot
-    Add-Type -Name Token -Namespace Krot -MemberDefinition @'
-[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError=true)]
-public static extern bool GetTokenInformation(System.IntPtr token, int info, out int value, int size, out int length);
-'@
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-    $type = $length = 0
-    # For the interactive logon, TokenElevationType (18) must be TokenElevationTypeLimited (3).
-    if (-not [Krot.Token]::GetTokenInformation($identity.Token, 18, [ref]$type, 4, [ref]$length)) {
-        throw 'GetTokenInformation failed'
-    }
-    $admin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if ($identity.User.Value -ne $Sid -or $admin -ne $Elevated.IsPresent -or (-not $Elevated -and $type -ne 3)) {
-        throw "Unexpected token (expected elevated=$Elevated, same SID=$($identity.User.Value -eq $Sid), admin=$admin, TokenElevationType=$type)"
-    }
-    $actions = if ($Elevated) { 'enable' } else { 'status', 'disable' }
-    foreach ($action in $actions) {
-        $start = [Diagnostics.ProcessStartInfo]::new($Program, ('--config "{0}" elevation {1}' -f $Config, $action))
-        $start.UseShellExecute = $false
-        $start.RedirectStandardOutput = $start.RedirectStandardError = $true
-        $start.StandardOutputEncoding = $start.StandardErrorEncoding = [Text.Encoding]::UTF8
-        $process = [Diagnostics.Process]::Start($start)
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit(30000)) {
-            $process.Kill()
-            [IO.File]::WriteAllText("$PSScriptRoot\$action", 'Timed out')
-            continue
-        }
-        [IO.File]::WriteAllText("$PSScriptRoot\$action", "$($process.ExitCode)`n$($stdout.Result)$($stderr.Result)")
-    }
-} catch {
-    [IO.File]::WriteAllText("$PSScriptRoot\error", $_.ToString())
-}
-"#;
+const ADMIN_CHILD: &str = "scheduler-child.exe";
 
-/// Run enable with a batch token without loading the user's profile.
-fn enable_as_batch_user(workspace: &Workspace, script: &Path, config: &Path) {
+fn token_elevation_type() -> Result<i32, String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Security::{GetTokenInformation, TOKEN_QUERY, TokenElevationType},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    let mut token = std::ptr::null_mut();
+    let mut kind = 0i32;
+    let mut length = 0;
+    // SAFETY: OpenProcessToken gives us one owned handle on success. The buffer
+    // for TokenElevationType is a writable TOKEN_ELEVATION_TYPE (i32).
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(format!("OpenProcessToken: {error}"));
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        if GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevationType,
+            (&raw mut kind).cast(),
+            std::mem::size_of::<i32>() as u32,
+            &mut length,
+        ) == 0
+        {
+            let error = std::io::Error::last_os_error();
+            return Err(format!("GetTokenInformation: {error}"));
+        }
+    }
+    Ok(kind)
+}
+
+/// The copied test executable runs only this step, never account setup or cleanup.
+fn administrator_child(test: &Path) -> Result<(), String> {
+    use windows_sys::Win32::Security::TokenElevationTypeLimited;
+
+    let (expected, actions): (bool, &[&str]) = match std::env::var("KROT_TEST_STEP").as_deref() {
+        Ok("enable") => (true, &["enable"]),
+        Ok("status-disable") => (false, &["status", "disable"]),
+        _ => return Err("Missing or invalid administrator step".into()),
+    };
+    let sid = std::env::var("KROT_TEST_SID").map_err(|_| "Missing test SID")?;
+    let same_sid = tasks::user_sid().as_deref().unwrap_or("") == sid && !sid.is_empty();
+    let elevated = tasks::elevated();
+    let kind = token_elevation_type()?;
+    if !same_sid || elevated != expected || (!expected && kind != TokenElevationTypeLimited) {
+        return Err(format!(
+            "Unexpected token (expected elevated={expected}, same SID={same_sid}, \
+             elevated={elevated}, TokenElevationType={kind})"
+        ));
+    }
+    let program = test.with_file_name("krot-cli.exe");
+    let config = std::env::current_dir().unwrap().join("config.json");
+    for &action in actions {
+        let (ok, printed) = krot(&program, &config, &["elevation", action], &[]);
+        std::fs::write(action, format!("success={ok}\n{printed}")).unwrap();
+    }
+    Ok(())
+}
+
+enum AdminStep {
+    Enable,
+    StatusDisable,
+}
+
+/// Only enable uses a batch logon. Request an interactive logon for the split
+/// token, without loading the user's profile in either case.
+fn run_administrator(workspace: &Workspace, step: AdminStep) -> u32 {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr::null_mut;
     use windows_sys::Win32::{
         Foundation::WAIT_OBJECT_0,
         Security::{LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, LogonUserW},
         System::Threading::{
-            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW,
-            GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
-            WaitForSingleObject,
+            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithLogonW,
+            CreateProcessWithTokenW, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW,
+            TerminateProcess, WaitForSingleObject,
         },
     };
 
@@ -504,76 +530,99 @@ fn enable_as_batch_user(workspace: &Workspace, script: &Path, config: &Path) {
     let root = std::env::var("SystemRoot").unwrap();
     let drive = std::env::var("SystemDrive").unwrap();
     let system = format!(r"{root}\System32");
-    let powershell = format!(r"{system}\WindowsPowerShell\v1.0");
-    let application = wide(&format!(r"{powershell}\powershell.exe"));
-    let dir = config.parent().unwrap().to_str().unwrap();
+    let child = workspace.program.with_file_name(ADMIN_CHILD);
+    let application = wide(child.to_str().unwrap());
+    let dir = workspace.config.parent().unwrap().to_str().unwrap();
     let directory = wide(dir);
+    let mode = match step {
+        AdminStep::Enable => "enable",
+        AdminStep::StatusDisable => "status-disable",
+    };
     // Supply a sorted environment instead of asking Windows to build one from the profile.
     // The final NUL here and the one added by wide terminate the block.
     let environment = wide(&format!(
-        "APPDATA={dir}\0ComSpec={system}\\cmd.exe\0LOCALAPPDATA={dir}\0\
-         PATH={system};{root};{system}\\Wbem;{powershell}\0\
+        "APPDATA={dir}\0CI=true\0ComSpec={system}\\cmd.exe\0\
+         KROT_TEST_SID={}\0KROT_TEST_STEP={mode}\0LOCALAPPDATA={dir}\0\
+         PATH={system};{root}\0RUNNER_ENVIRONMENT=github-hosted\0\
          SystemDrive={drive}\0SystemRoot={root}\0TEMP={dir}\0TMP={dir}\0\
-         USERPROFILE={dir}\0WINDIR={root}\0"
+         USERPROFILE={dir}\0WINDIR={root}\0",
+        user.sid
     ));
     let mut command = wide(&format!(
-        r#"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{}" "{}" "{}" "{}" -Elevated"#,
-        script.display(),
-        workspace.program.display(),
-        config.display(),
-        user.sid
+        "{ADMIN_CHILD} --exact \
+         the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_it_behind"
     ));
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
     };
     let mut info = PROCESS_INFORMATION::default();
-    let mut token = null_mut();
     let check = |ok: i32, api: &str| {
         assert!(ok != 0, "{api}: {}", std::io::Error::last_os_error());
     };
     // SAFETY: All strings are NUL-terminated and the command line is writable.
     // Each successful call transfers its new handles to OwnedHandle exactly once.
     unsafe {
-        check(
-            LogonUserW(
-                name.as_ptr(),
-                windows_sys::core::w!("."),
-                password.as_ptr(),
-                LOGON32_LOGON_BATCH,
-                LOGON32_PROVIDER_DEFAULT,
-                &mut token,
-            ),
-            "LogonUserW",
-        );
-        let token = OwnedHandle::from_raw_handle(token);
-        check(
-            CreateProcessWithTokenW(
-                token.as_raw_handle(),
-                0,
-                application.as_ptr(),
-                command.as_mut_ptr(),
-                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                environment.as_ptr().cast(),
-                directory.as_ptr(),
-                &startup,
-                &mut info,
-            ),
-            "CreateProcessWithTokenW",
-        );
+        let flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+        if matches!(step, AdminStep::Enable) {
+            let mut token = null_mut();
+            check(
+                LogonUserW(
+                    name.as_ptr(),
+                    windows_sys::core::w!("."),
+                    password.as_ptr(),
+                    LOGON32_LOGON_BATCH,
+                    LOGON32_PROVIDER_DEFAULT,
+                    &mut token,
+                ),
+                "LogonUserW",
+            );
+            let token = OwnedHandle::from_raw_handle(token);
+            check(
+                CreateProcessWithTokenW(
+                    token.as_raw_handle(),
+                    0,
+                    application.as_ptr(),
+                    command.as_mut_ptr(),
+                    flags,
+                    environment.as_ptr().cast(),
+                    directory.as_ptr(),
+                    &startup,
+                    &mut info,
+                ),
+                "CreateProcessWithTokenW",
+            );
+        } else {
+            check(
+                CreateProcessWithLogonW(
+                    name.as_ptr(),
+                    windows_sys::core::w!("."),
+                    password.as_ptr(),
+                    0,
+                    application.as_ptr(),
+                    command.as_mut_ptr(),
+                    flags,
+                    environment.as_ptr().cast(),
+                    directory.as_ptr(),
+                    &startup,
+                    &mut info,
+                ),
+                "CreateProcessWithLogonW",
+            );
+        }
         let process = OwnedHandle::from_raw_handle(info.hProcess);
         drop(OwnedHandle::from_raw_handle(info.hThread));
-        drop(token);
         let handle = process.as_raw_handle();
-        let wait = WaitForSingleObject(handle, 90_000);
+        // krot() allows up to two minutes per command.
+        let wait = WaitForSingleObject(handle, 250_000);
         if wait != WAIT_OBJECT_0 {
             TerminateProcess(handle, 1);
             WaitForSingleObject(handle, 5_000);
-            panic!("Waiting for filtered.ps1 failed (wait={wait})");
+            panic!("Waiting for {mode} failed (wait={wait})");
         }
         let mut code = 0;
         check(GetExitCodeProcess(handle, &mut code), "GetExitCodeProcess");
-        assert_eq!(code, 0, "PowerShell failed running filtered.ps1");
+        code
     }
 }
 
@@ -588,6 +637,14 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
         Ok("github-hosted"),
         "Creating a local administrator requires a disposable hosted runner"
     );
+    let test = std::env::current_exe().unwrap();
+    if test.ends_with(ADMIN_CHILD) {
+        if let Err(error) = administrator_child(&test) {
+            fs::write("error", &error).unwrap();
+            panic!("{error}");
+        }
+        return;
+    }
     assert!(tasks::elevated(), "The CI runner runs as an administrator");
     let policy = Command::new("reg.exe")
         .args([
@@ -611,8 +668,7 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
     let all = format!("\\{}-", name(&config));
     let divert = prefix(&config, "divert");
 
-    let script = directory.join("filtered.ps1");
-    fs::write(&script, FILTERED_ADMIN).unwrap();
+    fs::copy(test, workspace.program.with_file_name(ADMIN_CHILD)).unwrap();
     let log_profile = |stage: &str| {
         let user = &workspace.user;
         let output = powershell(
@@ -624,14 +680,15 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
         eprintln!("Scheduler #143 {stage}: {}", combined(&output).trim());
     };
     log_profile("before first logon");
-    enable_as_batch_user(&workspace, &script, &config);
+    let code = run_administrator(&workspace, AdminStep::Enable);
     log_profile("after enable");
     if let Ok(error) = fs::read_to_string(directory.join("error")) {
         panic!("{error}");
     }
+    assert_eq!(code, 0, "Administrator child failed running enable");
     let enable = fs::read_to_string(directory.join("enable")).unwrap();
     assert!(
-        enable.starts_with("0\n") && enable.contains("включён"),
+        enable.starts_with("success=true\n") && enable.contains("включён"),
         "{enable}"
     );
     let before = listed(&divert);
@@ -639,21 +696,7 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
     assert_eq!(before.len(), 1, "{before:?}");
     assert!(remembered_before);
 
-    let (ok, printed) = workspace.user.run(
-        directory,
-        Path::new("powershell.exe"),
-        &[
-            "-NoProfile".as_ref(),
-            "-NonInteractive".as_ref(),
-            "-ExecutionPolicy".as_ref(),
-            "Bypass".as_ref(),
-            "-File".as_ref(),
-            script.as_os_str(),
-            workspace.program.as_os_str(),
-            config.as_os_str(),
-            workspace.user.sid.as_ref(),
-        ],
-    );
+    let code = run_administrator(&workspace, AdminStep::StatusDisable);
     log_profile("after status/disable");
     let error = fs::read_to_string(directory.join("error")).ok();
     let status = fs::read_to_string(directory.join("status")).unwrap_or_default();
@@ -669,28 +712,34 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
         after.len()
     );
     // Keep both answers in the CI log even when libtest hides a passing test's output.
-    if ok && error.is_none() {
+    if code == 0 && error.is_none() {
         writeln!(std::io::stderr(), "Scheduler #143: {report}").unwrap();
     }
     drop(cleanup);
     workspace.remove();
     assert!(listed(&all).is_empty());
-    assert!(ok, "{printed}");
     if let Some(error) = error {
         panic!("{error}");
     }
+    assert_eq!(
+        code, 0,
+        "Administrator child failed running status/disable: {report}"
+    );
     assert!(
-        status.starts_with("0\n") && status.contains("включён"),
+        status.starts_with("success=true\n") && status.contains("включён"),
         "{report}"
     );
-    if disable.starts_with("0\n") {
+    if disable.starts_with("success=true\n") {
         assert!(
             disable.contains("выключен") && after.is_empty() && !remembered,
             "{report}"
         );
     } else {
         assert!(
-            disable.contains("задани") && after == before && remembered,
+            disable.starts_with("success=false\n")
+                && disable.contains("задани")
+                && after == before
+                && remembered,
             "{report}"
         );
     }
