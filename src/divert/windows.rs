@@ -1085,6 +1085,15 @@ pub(super) fn run_assigned(assignment: crate::service::Assignment) -> Result<()>
     std::process::exit(if result.is_ok() { 0 } else { 1 })
 }
 
+fn helper_arguments(config: &str) -> Vec<String> {
+    let mut arguments = vec!["--config".into(), config.into(), "divert".into()];
+    // The elevated helper may see a task that the filtered token could not see.
+    if let Some(sid) = crate::tasks::confirmation_sid(Path::new(config)) {
+        arguments.extend(["--remember".into(), sid]);
+    }
+    arguments
+}
+
 pub(super) fn launch(config: &Path, prompt: super::Prompt) -> Result<()> {
     // The installed copy has the service: no consent, no task and nothing elevated from here.
     if crate::service::installed() {
@@ -1092,10 +1101,8 @@ pub(super) fn launch(config: &Path, prompt: super::Prompt) -> Result<()> {
     }
     use crate::tasks;
     let program = tasks::program()?;
-    let path = config;
     let config = config
         .to_str()
-        .filter(|path| !path.contains('"'))
         .context("Путь к конфигурации нельзя передать помощнику.")?;
     if !tasks::elevated() {
         return launch_unelevated(config, prompt, |parameters| {
@@ -1103,13 +1110,8 @@ pub(super) fn launch(config: &Path, prompt: super::Prompt) -> Result<()> {
                 .context("Права администратора не предоставлены: перехват не запущен.")
         });
     }
-    let sid = tasks::confirmation_sid(path);
-    let mut arguments = vec!["--config", config, "divert"];
-    if let Some(sid) = &sid {
-        arguments.extend(["--remember", sid.as_str()]);
-    }
     std::process::Command::new(&program)
-        .args(&arguments)
+        .args(helper_arguments(config))
         .creation_flags(0x0800_0000 | 0x0000_0200)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1133,29 +1135,45 @@ fn launch_unelevated(
         prompt != super::Prompt::Never,
         "Права администратора для перехвата не сохранены: нажмите «Предоставить права…»."
     );
-    let mut parameters = format!("--config \"{config}\" divert");
-    // The elevated helper may see a task that the filtered token could not see.
-    if let Some(sid) = tasks::confirmation_sid(path) {
-        parameters.push_str(&format!(" --remember {sid}"));
-    }
-    request(&parameters)
+    let arguments = helper_arguments(config);
+    request(&crate::autostart::windows_command(&arguments))
+}
+
+#[test]
+fn runas_escapes_the_config_argument_without_a_remembered_sid() {
+    let config = r#"C:\Мои файлы\"КРОТ"\"#;
+    assert_eq!(helper_arguments(config), ["--config", config, "divert"]);
+    let mut parameters = String::new();
+    launch_unelevated(config, super::Prompt::Always, |args| {
+        parameters.push_str(args);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(parameters, r#"--config "C:\Мои файлы\\\"КРОТ\"\\" divert"#);
 }
 
 #[test]
 fn if_needed_keeps_the_callers_sid_when_the_task_is_not_visible() {
     use super::Prompt;
     let directory = tempfile::tempdir().unwrap();
-    let store = Store::new(directory.path().join("config.json")).unwrap();
+    let store = Store::new(directory.path().join("Мой КРОТ.json")).unwrap();
     let sid = crate::tasks::user_sid().unwrap();
     std::fs::write(store.sidecar(".elevation-on"), format!("R {sid}")).unwrap();
     let config = store.path.to_str().unwrap();
+    assert_eq!(
+        helper_arguments(config),
+        ["--config", config, "divert", "--remember", &sid]
+    );
     let mut parameters = String::new();
     launch_unelevated(config, Prompt::IfNeeded, |args| {
         parameters.push_str(args);
         Ok(())
     })
     .unwrap();
-    assert!(parameters.ends_with(&format!(" divert --remember {sid}")));
+    assert_eq!(
+        parameters,
+        format!(r#"--config "{config}" divert --remember {sid}"#)
+    );
     assert!(launch_unelevated(config, Prompt::Never, |_| panic!("unexpected UAC")).is_err());
 }
 
