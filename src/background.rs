@@ -27,6 +27,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(any(windows, test))]
+use crate::apps::DivertRule;
 use crate::{
     apps::{AppRule, AppRuntime, Apps, DivertReport, DivertStats, Interceptor},
     config::{Config, Store, Tunnel, atomic_json},
@@ -122,6 +124,7 @@ const DIVERT_STABLE: Duration = Duration::from_secs(60);
 const DIVERT_SILENT_ERROR: &str =
     "Помощник перехвата запускается, но не остаётся подключённым. Нажмите «Предоставить права…».";
 const MAX_APP_LOGS: usize = 200;
+const MAX_REPORT_LOGS: usize = 1000;
 
 /// The last word from the elevated helper and what it has reported so far.
 #[derive(Default)]
@@ -517,44 +520,43 @@ impl Client {
 pub(crate) struct DivertSync {
     owner: Option<Metadata>,
     send_levels: bool,
+    pending: Vec<(String, String, Level)>,
 }
 
 #[cfg(any(windows, test))]
 impl DivertSync {
+    /// Keep one report in flight. Any overflow waits in the bounded producer queue.
+    pub(crate) fn collect_logs(&mut self, incoming: &mut Vec<(String, String, Level)>) {
+        let count = incoming.len().min(MAX_REPORT_LOGS - self.pending.len());
+        self.pending.extend(incoming.drain(..count));
+    }
+
+    /// One report per tick. The first reply from each owner supplies both the current
+    /// rules and the journal format. Only a valid rules reply acknowledges a batch.
     pub(crate) async fn send(
         &mut self,
         client: &Client,
         mut report: DivertReport,
-        pending: &[(String, String, Level)],
-    ) -> Result<Value> {
+    ) -> Result<Option<Vec<DivertRule>>> {
         let owner = Owner(client.metadata()?);
-        let send =
-            |report: &DivertReport| client.request_to("divert_sync", json!(report), Some(&owner));
-        let mut send_levels = self.send_levels;
-        if self.owner.as_ref() != Some(&owner.0) && !pending.is_empty() {
-            // Older backgrounds reject unknown fields. Ask the new owner with counters
-            // alone, keeping both journal lines and one-shot events for the actual report.
-            let events = std::mem::take(&mut report.events);
-            let reply = send(&report).await?;
-            if reply["stop"].as_bool() == Some(true) {
-                return Ok(reply);
-            }
-            ensure!(
-                reply["rules"].is_array(),
-                "Некорректный ответ фонового процесса."
-            );
-            send_levels = reply["log_levels"].as_bool() == Some(true);
-            report.events = events;
+        let known = self.owner.as_ref() == Some(&owner.0);
+        if known {
+            report.set_logs(&self.pending, self.send_levels);
         }
-        report.set_logs(pending, send_levels);
-        let reply = send(&report).await?;
-        ensure!(
-            reply["rules"].is_array(),
-            "Некорректный ответ фонового процесса."
-        );
+        let reply = client
+            .request_to("divert_sync", json!(report), Some(&owner))
+            .await?;
+        if reply["stop"].as_bool() == Some(true) {
+            return Ok(None);
+        }
+        let rules = serde_json::from_value(reply["rules"].clone())
+            .context("Некорректный ответ фонового процесса.")?;
+        if known {
+            self.pending.clear();
+        }
         self.owner = Some(owner.0);
         self.send_levels = reply["log_levels"].as_bool() == Some(true);
-        Ok(reply)
+        Ok(Some(rules))
     }
 }
 
@@ -1013,7 +1015,7 @@ impl Service {
                 );
                 ensure!(
                     report.error.chars().count() <= 400
-                        && report.logs.len() <= 1000
+                        && report.logs.len() <= MAX_REPORT_LOGS
                         && report.events.len() <= crate::journal::MAX_PANICS,
                     "Отчёт перехвата превышает допустимый размер."
                 );
@@ -1502,6 +1504,56 @@ mod tests {
         assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap(), response);
     }
 
+    fn replace_background(store: &Store, listener: &TcpListener) {
+        let metadata = Metadata {
+            port: listener.local_addr().unwrap().port(),
+            token: hex::encode(rand::random::<[u8; 32]>()),
+        };
+        atomic_json(&store.sidecar(".background.json"), &metadata, Some(4096)).unwrap();
+    }
+
+    /// Answer exactly one authenticated request per tick, including after a takeover.
+    async fn helper_tick(
+        listener: &TcpListener,
+        client: &Client,
+        sync: &mut DivertSync,
+        report: DivertReport,
+        reply: Value,
+    ) -> (Result<Option<Vec<DivertRule>>>, Value) {
+        let metadata = client.metadata().unwrap();
+        let serve = async {
+            let mut reader = BufReader::new(listener.accept().await.unwrap().0);
+            let challenge: Challenge =
+                serde_json::from_slice(&read_line(&mut reader, 4096).await.unwrap()).unwrap();
+            let tag = hex::encode(
+                proof(&metadata.token, &challenge.nonce)
+                    .finalize()
+                    .into_bytes(),
+            );
+            reader
+                .get_mut()
+                .write_all(format!("{}\n", json!({"proof": tag})).as_bytes())
+                .await
+                .unwrap();
+            let request: Request =
+                serde_json::from_slice(&read_line(&mut reader, MAX_MESSAGE).await.unwrap())
+                    .unwrap();
+            assert!(request.token == metadata.token);
+            assert_eq!(request.command, "divert_sync");
+            reader
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            request.payload
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(sync.send(client, report), serve)
+        })
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn log_regression_pending_lines_follow_the_current_background_owner() {
         let directory = tempfile::tempdir().unwrap();
@@ -1510,79 +1562,112 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let mut sync = DivertSync::default();
         // Even a reused port belongs to another instance when the token changes.
-        for (index, supports) in [true, false, true].into_iter().enumerate() {
-            let metadata = Metadata {
-                port: listener.local_addr().unwrap().port(),
-                token: hex::encode(rand::random::<[u8; 32]>()),
-            };
-            atomic_json(&store.sidecar(".background.json"), &metadata, Some(4096)).unwrap();
-            let pending = if index == 0 {
-                vec![]
-            } else {
-                vec![("rule".into(), "Ошибка.example".into(), Level::Info)]
-            };
-            let report = DivertReport {
+        for supports in [true, false, true] {
+            replace_background(&store, &listener);
+            let mut reply = json!({"ok": true, "value": {"rules": []}});
+            if supports {
+                reply["value"]["log_levels"] = json!(true);
+            }
+            let mut incoming = vec![("rule".into(), "Ошибка.example".into(), Level::Info)];
+            sync.collect_logs(&mut incoming);
+            let mut report = DivertReport {
                 version: env!("CARGO_PKG_VERSION").into(),
                 events: vec!["event".into()],
                 ..Default::default()
             };
-            let serve = async {
-                loop {
-                    let mut reader = BufReader::new(listener.accept().await.unwrap().0);
-                    let challenge: Challenge =
-                        serde_json::from_slice(&read_line(&mut reader, 4096).await.unwrap())
-                            .unwrap();
-                    let tag = hex::encode(
-                        proof(&metadata.token, &challenge.nonce)
-                            .finalize()
-                            .into_bytes(),
-                    );
-                    reader
-                        .get_mut()
-                        .write_all(format!("{}\n", json!({"proof": tag})).as_bytes())
-                        .await
-                        .unwrap();
-                    let request: Request =
-                        serde_json::from_slice(&read_line(&mut reader, MAX_MESSAGE).await.unwrap())
-                            .unwrap();
-                    assert!(request.token == metadata.token);
-                    assert_eq!(request.command, "divert_sync");
-                    let payload = request.payload;
-                    let mut reply = json!({"ok": true, "value": {"rules": []}});
-                    if supports {
-                        reply["value"]["log_levels"] = json!(true);
-                    } else {
-                        assert!(
-                            payload.get("log_levels").is_none(),
-                            "old process rejects unknown fields"
-                        );
-                    }
-                    reader
-                        .get_mut()
-                        .write_all(format!("{reply}\n").as_bytes())
-                        .await
-                        .unwrap();
-                    if index != 0 && payload["logs"].as_array().unwrap().is_empty() {
-                        assert!(payload.get("events").is_none());
-                        continue;
-                    }
-                    assert_eq!(payload["events"], json!(["event"]));
-                    if index != 0 {
-                        assert_eq!(payload["logs"], json!([["rule", "Ошибка.example"]]));
-                        if supports {
-                            assert_eq!(payload["log_levels"], json!(["info"]));
-                        }
-                    }
-                    break;
-                }
-            };
-            let (result, ()) = timeout(Duration::from_secs(5), async {
-                tokio::join!(sync.send(&client, report, &pending), serve)
-            })
-            .await
-            .unwrap();
-            result.unwrap();
+            let (result, first) =
+                helper_tick(&listener, &client, &mut sync, report.clone(), reply.clone()).await;
+            assert_eq!(result.unwrap(), Some(vec![]));
+            assert_eq!(first["events"], json!(["event"]));
+            assert_eq!(first["logs"], json!([]));
+            assert!(first.get("log_levels").is_none());
+            report.events.clear();
+            let (result, next) = helper_tick(&listener, &client, &mut sync, report, reply).await;
+            assert_eq!(result.unwrap(), Some(vec![]));
+            assert!(next.get("events").is_none());
+            assert_eq!(next["logs"], json!([["rule", "Ошибка.example"]]));
+            if supports {
+                assert_eq!(next["log_levels"], json!(["info"]));
+            } else {
+                assert!(
+                    next.get("log_levels").is_none(),
+                    "old process rejects unknown fields"
+                );
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn log_regression_takeover_after_two_failed_reports_keeps_rules_and_batches() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().join("config.json")).unwrap();
+        let client = Client::new(&store);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut sync = DivertSync::default();
+        replace_background(&store, &listener);
+        let report = DivertReport {
+            version: env!("CARGO_PKG_VERSION").into(),
+            ..Default::default()
+        };
+        let mut reply = json!({"ok": true, "value": {"rules": [], "log_levels": true}});
+        let (initial, _) =
+            helper_tick(&listener, &client, &mut sync, report.clone(), reply.clone()).await;
+        assert_eq!(initial.unwrap(), Some(vec![]));
+
+        let mut incoming = Vec::new();
+        for (start, failure) in [
+            (0usize, json!({"ok": false, "error": "failed"})),
+            (500, json!({"ok": true, "value": {"rules": [null]}})),
+        ] {
+            incoming.extend((start..start + 500).map(|i| ("r".into(), i.to_string(), Level::Warn)));
+            sync.collect_logs(&mut incoming);
+            let (result, sent) =
+                helper_tick(&listener, &client, &mut sync, report.clone(), failure).await;
+            assert!(result.is_err());
+            assert_eq!(sent["logs"].as_array().unwrap().len(), start + 500);
+        }
+
+        replace_background(&store, &listener);
+        incoming.push(("r".into(), "1000".into(), Level::Info));
+        sync.collect_logs(&mut incoming);
+        assert_eq!(incoming.len(), 1, "a full batch leaves overflow queued");
+        let rules = json!([{"id":"r","path":"app.exe","children":false,"direct":false,
+            "proxy":null,"udp":false,"quic":false}]);
+        reply["value"]["rules"] = rules.clone();
+        let mut takeover = report.clone();
+        takeover.stats.insert(
+            "r".into(),
+            DivertStats {
+                total: 17,
+                ..Default::default()
+            },
+        );
+        takeover.events.push("event".into());
+        let (result, sent) =
+            helper_tick(&listener, &client, &mut sync, takeover, reply.clone()).await;
+        assert_eq!(json!(result.unwrap().unwrap()), rules);
+        assert_eq!(sent["logs"], json!([]));
+        assert_eq!(sent["stats"]["r"]["total"], 17);
+        assert_eq!(sent["events"], json!(["event"]));
+
+        for (start, count) in [(0usize, 1000usize), (1000, 1), (1001, 0)] {
+            sync.collect_logs(&mut incoming);
+            let (result, sent) =
+                helper_tick(&listener, &client, &mut sync, report.clone(), reply.clone()).await;
+            assert_eq!(json!(result.unwrap().unwrap()), rules);
+            assert_eq!(sent["logs"].as_array().unwrap().len(), count);
+            for offset in 0..count {
+                let index = start + offset;
+                assert_eq!(sent["logs"][offset], json!(["r", index.to_string()]));
+                assert_eq!(
+                    sent["log_levels"][offset],
+                    if index == 1000 { "info" } else { "warn" }
+                );
+            }
+        }
+        let stop = json!({"ok":true, "value":{"rules":[],"stop":true}});
+        let (result, _) = helper_tick(&listener, &client, &mut sync, report, stop).await;
+        assert_eq!(result.unwrap(), None);
     }
 
     #[tokio::test(start_paused = true)]

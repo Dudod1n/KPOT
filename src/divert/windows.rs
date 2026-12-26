@@ -973,11 +973,10 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
         return Err(error);
     }
     let mut failures = 0;
-    let mut pending = Vec::new();
     let mut sync = DivertSync::default();
     // A stopped КРОТ is noticed within seconds, so an update never waits long for the helper.
     while failures < 3 {
-        pending.append(&mut shared.logs.lock().unwrap());
+        sync.collect_logs(&mut shared.logs.lock().unwrap());
         events.extend(
             crate::journal::take_panics()
                 .into_iter()
@@ -1007,21 +1006,11 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
             events: events.clone(),
             ..Default::default()
         };
-        let reply = sync.send(&client, report, &pending).await.ok();
-        // Another version of КРОТ took over: its own helper has to be started instead.
-        if reply
-            .as_ref()
-            .is_some_and(|reply| reply.get("stop").and_then(|stop| stop.as_bool()) == Some(true))
-        {
-            break;
-        }
-        let rules = reply
-            .and_then(|reply| reply.get("rules").cloned())
-            .and_then(|rules| serde_json::from_value::<Vec<DivertRule>>(rules).ok());
-        match rules {
-            Some(rules) => {
+        match sync.send(&client, report).await {
+            // Another version of КРОТ took over: its own helper has to be started instead.
+            Ok(None) => break,
+            Ok(Some(rules)) => {
                 failures = 0;
-                pending.clear();
                 events.clear();
                 let mut current = shared.rules.lock().unwrap();
                 if *current != rules {
@@ -1040,7 +1029,7 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
                     shared.generation.fetch_add(1, Ordering::Release);
                 }
             }
-            None => failures += 1,
+            Err(_) => failures += 1,
         }
         tokio::time::sleep(SYNC_TIME).await;
     }
