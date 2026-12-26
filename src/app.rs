@@ -253,37 +253,14 @@ pub fn run() -> Result<()> {
                 Ok(())
             }
             Some(Command::Elevation { action }) => {
-                use crate::tasks::{Kind, registered, remembering, set_remembering};
+                #[cfg(windows)]
+                let status = crate::tasks::elevation_status(&store.path, &action)?;
                 #[cfg(not(windows))]
-                anyhow::ensure!(action == "status", "Перехват трафика приложений работает только в Windows.");
-                match action.as_str() {
-                    "enable" => {
-                        set_remembering(&store.path, true)?;
-                        #[cfg(windows)]
-                        if crate::tasks::elevated() { crate::tasks::register(&store.path, Kind::Divert)?; }
-                        else { println!("Права запомнятся при следующем подтверждении запроса Windows («Предоставить права…»)."); }
-                    }
-                    "disable" => {
-                        // The task goes first: if Windows refuses to delete it, remembering stays
-                        // on and the status keeps telling that the task still gives the rights.
-                        #[cfg(windows)]
-                        // A Task Scheduler that cannot be read has no task to remove.
-                        if let Err(error) = crate::tasks::unregister(&store.path, Kind::Divert, true)
-                            && registered(&store.path, Kind::Divert, true).unwrap_or(false)
-                        {
-                            return Err(error);
-                        }
-                        set_remembering(&store.path, false)?;
-                    }
-                    _ => {}
-                }
-                // A Task Scheduler that cannot be read gives no rights either: the status is
-                // "off", not a failure of the command.
-                let enabled = remembering(&store.path) && registered(&store.path, Kind::Divert, false).unwrap_or(false);
-                println!("Перехват без запроса прав: {}.", if enabled {"включён"} else {"выключен"});
-                if !enabled && registered(&store.path, Kind::Divert, true).unwrap_or(false) {
-                    println!("Задание планировщика с правами администратора осталось. Удалите его: krot-cli elevation disable.");
-                }
+                let status = {
+                    anyhow::ensure!(action == "status", "Перехват трафика приложений работает только в Windows.");
+                    "выключен."
+                };
+                println!("Перехват без запроса прав: {status}");
                 Ok(())
             }
             Some(Command::ApplyUpdate { manifest }) => runtime.block_on(crate::update::apply_install(&manifest)),

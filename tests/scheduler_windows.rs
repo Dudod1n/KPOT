@@ -574,9 +574,10 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
         "{enable}"
     );
     let before = listed(&divert);
-    let remembered_before = tasks::remembering(&config);
+    // The test runner is a different administrator from the one in both tokens.
+    let marker = Store::new(&config).unwrap().sidecar(".elevation-on");
+    let choice = fs::read(&marker).unwrap();
     assert_eq!(before.len(), 1, "{before:?}");
-    assert!(remembered_before);
 
     let (ok, printed) = workspace.user.run(
         directory,
@@ -597,10 +598,10 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
     let status = fs::read_to_string(directory.join("status")).unwrap_or_default();
     let disable = fs::read_to_string(directory.join("disable")).unwrap_or_default();
     let after = listed(&divert);
-    let remembered = tasks::remembering(&config);
+    let remembered = marker.try_exists().unwrap();
     let report = format!(
         "EnableLUA=1, same SID, TokenElevationTypeLimited\nenable: {enable}\n\
-         Divert tasks before status: {}, remembered: {remembered_before}\n\
+         Divert tasks before status: {}, marker present\n\
          status: {status}\ndisable: {disable}\n\
          Divert tasks after disable: {}, remembered: {remembered}",
         before.len(),
@@ -609,6 +610,9 @@ fn the_filtered_administrator_sees_the_elevated_task_and_cannot_silently_leave_i
     // Keep both answers in the CI log even when libtest hides a passing test's output.
     if ok && error.is_none() {
         writeln!(std::io::stderr(), "Scheduler #143: {report}").unwrap();
+    }
+    if remembered {
+        assert!(fs::read(&marker).unwrap() == choice);
     }
     drop(cleanup);
     let (account, sid) = (workspace.user.name.clone(), workspace.user.sid.clone());
@@ -1096,46 +1100,287 @@ fn a_standard_user_turns_autostart_on_and_off_through_its_own_logon_task() {
     workspace.remove();
 }
 
-/// Expected behaviour that Windows does not give yet: a task that an elevated process
-/// registered is not visible to the user's own processes at all (the root folder of the Task
-/// Scheduler lets users only add tasks, and the task's file belongs to administrators), so
-/// `elevation status` and `elevation disable` report "off" while the task stays.
+/// Check the helper's registration path without opening the driver. Registration
+/// joins on exit even if another helper already holds the interception lock.
+fn confirm_as_admin(program: &Path, config: &Path, sid: &str) {
+    let store = Store::new(config).unwrap();
+    let _lease = Store::new(store.sidecar(".divert"))
+        .unwrap()
+        .lock()
+        .unwrap();
+    let (ok, printed) = krot(program, config, &["divert", "--remember", sid], &[]);
+    assert!(!ok && printed.contains("другом экземпляре"));
+}
+
 #[test]
-#[ignore = "an elevated process's tasks are invisible to the standard user: Dudod1n/KPOT#125"]
-fn a_standard_user_keeps_the_choice_and_reports_tasks_that_an_elevated_process_registered() {
+fn elevation_retries_after_a_reader_denied_writing_or_deleting_the_marker() {
+    use std::{fs, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    if !ci() {
+        return;
+    }
+    assert!(tasks::elevated());
+    let temp = tempfile::tempdir().unwrap();
+    let config = store(temp.path().join("config.json"));
+    let marker = Store::new(&config).unwrap().sidecar(".elevation-on");
+    let _cleanup = Cleanup(vec![name(&config)]);
+    let divert = prefix(&config, "divert");
+    let elevation = |action| cli(&config, &["elevation", action]);
+    let locked = || {
+        fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&marker)
+            .unwrap()
+    };
+
+    let sid = tasks::user_sid().unwrap();
+    let pending = format!("P {sid}");
+    fs::write(&marker, &pending).unwrap();
+    let reader = locked();
+    assert!(!elevation("enable").0);
+    assert!(listed(&divert).is_empty());
+    assert!(fs::read(&marker).unwrap() == pending.as_bytes());
+    drop(reader);
+    let (ok, printed) = elevation("enable");
+    assert!(ok && printed.contains("включён"));
+    let names = listed(&divert);
+    assert_eq!(names.len(), 1);
+    let definition = || {
+        let output = schtasks(&["/query", "/tn", &names[0], "/xml"]);
+        assert!(output.status.success() && !output.stdout.is_empty());
+        output.stdout
+    };
+    let original = definition();
+    let choice = fs::read(&marker).unwrap();
+    assert!(choice == format!("R {sid}").as_bytes());
+    let rejected = || {
+        assert!(!elevation("disable").0);
+        assert!(fs::read(&marker).unwrap() == choice);
+        assert_eq!(listed(&divert), names);
+        assert!(definition() == original);
+    };
+    let reader = locked();
+    rejected();
+    drop(reader);
+    let permissions = fs::metadata(&marker).unwrap().permissions();
+    let mut readonly = permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&marker, readonly).unwrap();
+    rejected();
+    fs::set_permissions(&marker, permissions).unwrap();
+
+    let (ok, printed) = elevation("disable");
+    assert!(ok && printed.contains("выключен"));
+    assert!(listed(&divert).is_empty());
+    assert!(!marker.try_exists().unwrap());
+}
+
+#[test]
+fn elevation_requires_a_readable_choice_and_a_confirmed_task_after_consent() {
+    use std::{fs, os::windows::fs::OpenOptionsExt};
+    if !ci() {
+        return;
+    }
+    assert!(tasks::elevated());
+    let temp = tempfile::tempdir().unwrap();
+    let config = store(temp.path().join("config.json"));
+    let marker = Store::new(&config).unwrap().sidecar(".elevation-on");
+    let _cleanup = Cleanup(vec![name(&config)]);
+    let divert = prefix(&config, "divert");
+    let elevation = |action| cli(&config, &["elevation", action]);
+    let reject = |(ok, printed): (bool, String)| {
+        assert!(!ok && printed.contains("Не удалось"));
+        assert!(!printed.contains("выключен") && !printed.contains("включён"));
+    };
+
+    // An empty legacy marker alone gives no proof of ownership.
+    fs::write(&marker, b"").unwrap();
+    let sid = tasks::user_sid().unwrap();
+    confirm_as_admin(env!("CARGO_BIN_EXE_krot-cli").as_ref(), &config, &sid);
+    assert!(listed(&divert).is_empty());
+    assert!(fs::read(&marker).unwrap().is_empty());
+    for action in ["status", "disable", "enable"] {
+        reject(elevation(action));
+        assert!(fs::read(&marker).unwrap().is_empty());
+        assert!(listed(&divert).is_empty());
+    }
+
+    // The first confirmation with the requesting account's own token creates Divert.
+    fs::write(&marker, format!("P {sid}")).unwrap();
+    confirm_as_admin(env!("CARGO_BIN_EXE_krot-cli").as_ref(), &config, "S-1-5-18");
+    assert!(listed(&divert).is_empty());
+    confirm_as_admin(env!("CARGO_BIN_EXE_krot-cli").as_ref(), &config, &sid);
+    let names = listed(&divert);
+    assert_eq!(names.len(), 1);
+    let choice = fs::read(&marker).unwrap();
+    let (ok, printed) = elevation("status");
+    assert!(ok && printed.contains("включён"));
+
+    let moved = temp.path().join("krot-cli.exe");
+    fs::copy(env!("CARGO_BIN_EXE_krot-cli"), &moved).unwrap();
+    let (ok, printed) = krot(&moved, &config, &["elevation", "status"], &[]);
+    assert!(ok && printed.contains("следующем подтверждении") && !printed.contains("disable"));
+    assert!(printed.contains("той же учётной записью"));
+    assert!(printed.contains("Задание планировщика прежней копии осталось"));
+    assert!(
+        schtasks(&["/change", "/tn", &names[0], "/disable"])
+            .status
+            .success()
+    );
+    let (ok, printed) = elevation("status");
+    assert!(ok && printed.contains("следующем подтверждении") && !printed.contains("disable"));
+    assert!(!printed.contains("прежней копии"));
+    assert!(
+        schtasks(&["/change", "/tn", &names[0], "/enable"])
+            .status
+            .success()
+    );
+
+    for action in ["status", "disable", "enable"] {
+        reject(without_scheduler(&config, &["elevation", action]));
+        assert!(fs::read(&marker).unwrap() == choice);
+        let exclusive = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&marker)
+            .unwrap();
+        reject(elevation(action));
+        drop(exclusive);
+        assert!(fs::read(&marker).unwrap() == choice);
+        fs::write(&marker, b"bad data").unwrap();
+        reject(elevation(action));
+        assert!(fs::read(&marker).unwrap() == b"bad data");
+        fs::write(&marker, &choice).unwrap();
+        assert_eq!(listed(&divert), names);
+    }
+
+    // A readable task of this same account makes a legacy choice unambiguous.
+    fs::write(&marker, b"").unwrap();
+    let (ok, printed) = elevation("status");
+    assert!(ok && printed.contains("включён"));
+    assert!(elevation("enable").0);
+    assert!(fs::read(&marker).unwrap().is_empty());
+    assert!(elevation("disable").0);
+    assert!(!marker.try_exists().unwrap());
+    assert!(listed(&divert).is_empty());
+
+    // A task removed manually can only be recreated by an explicit elevated
+    // enable from its owner. An automatic helper must not undo the deletion.
+    assert!(elevation("enable").0);
+    assert!(fs::read(&marker).unwrap() == choice);
+    assert!(
+        schtasks(&["/delete", "/tn", &names[0], "/f"])
+            .status
+            .success()
+    );
+    reject(elevation("status"));
+    reject(elevation("disable"));
+    confirm_as_admin(env!("CARGO_BIN_EXE_krot-cli").as_ref(), &config, &sid);
+    assert!(listed(&divert).is_empty());
+    assert!(fs::read(&marker).unwrap() == choice);
+    let (ok, printed) = elevation("enable");
+    assert!(ok && printed.contains("включён"));
+    assert_eq!(listed(&divert), names);
+    assert!(fs::read(&marker).unwrap() == choice);
+    assert!(elevation("disable").0);
+    assert!(listed(&divert).is_empty());
+    assert!(!marker.try_exists().unwrap());
+}
+
+#[test]
+fn a_standard_user_cannot_take_over_or_clear_the_administrators_elevation_choice() {
+    use std::fs;
     if !ci() {
         return;
     }
     assert!(tasks::elevated(), "The CI runner runs as an administrator");
     let workspace = Workspace::create(Account::Standard);
-    let (user, program, config) = (&workspace.user, &workspace.program, &workspace.config);
-    let cleanup = Cleanup(vec![name(config)]);
-    let divert = prefix(config, "divert");
+    let (user, program) = (&workspace.user, &workspace.program);
+    let sid = tasks::user_sid().unwrap();
+    assert!(sid != user.sid);
+    let other = workspace.config.with_file_name("reregistered.json");
+    let cleanup = Cleanup(vec![name(&workspace.config), name(&other)]);
 
-    // An elevated КРОТ remembered the rights in a task of the user.
-    let (ok, printed) = krot(program, config, &["elevation", "enable"], &[]);
-    assert!(ok && printed.contains("включён"), "{printed}");
-    let names = listed(&divert);
-    assert_eq!(names.len(), 1, "{names:?}");
-    let arguments = format!("--config \"{}\" divert", config.display());
-    register_elevated(
-        user.scripts.path(),
-        &names[0],
-        &task_xml(&user.sid, program, &arguments, false),
-    );
-    let (ok, printed) = workspace.krot(&["elevation", "status"]);
-    assert!(ok && printed.contains("включён"), "{printed}");
-
-    // Windows refuses to delete the task and denies the elevation request: turning
-    // remembering off fails and keeps the choice, so the status still tells the truth.
+    // Standard user opts in before the first prompt. Confirmation from a different
+    // account does not bind that account to the choice. The user can still cancel.
+    let config = &workspace.config;
+    let marker = Store::new(config).unwrap().sidecar(".elevation-on");
+    let (ok, printed) = workspace.krot(&["elevation", "enable"]);
+    assert!(ok && printed.contains("следующем подтверждении"));
+    assert!(printed.contains("той же учётной записью"));
+    let pending = fs::read(&marker).unwrap();
+    confirm_as_admin(program, config, &user.sid);
+    assert!(listed(&prefix(config, "divert")).is_empty());
+    assert!(fs::read(&marker).unwrap() == pending);
     let (ok, printed) = workspace.krot(&["elevation", "disable"]);
-    assert!(!ok, "{printed}");
-    assert!(printed.contains("задани"), "{printed}");
-    assert_eq!(listed(&divert), names);
-    assert!(tasks::remembering(config), "{printed}");
+    assert!(ok && printed.contains("выключен"));
+    assert!(!marker.try_exists().unwrap());
+
+    for (reregister, config) in [(false, &workspace.config), (true, &other)] {
+        let admin = |action| krot(program, config, &["elevation", action], &[]);
+        let (ok, printed) = admin("enable");
+        assert!(ok && printed.contains("включён"));
+        let divert = prefix(config, "divert");
+        let names = listed(&divert);
+        assert_eq!(names.len(), 1);
+        let marker = Store::new(config).unwrap().sidecar(".elevation-on");
+        let choice = fs::read(&marker).unwrap();
+
+        // First the unchanged task. In the original #125 reproduction the elevated
+        // process then replaced its principal with the standard user's SID.
+        if reregister {
+            let arguments = format!("--config \"{}\" divert", config.display());
+            register_elevated(
+                user.scripts.path(),
+                &names[0],
+                &task_xml(&user.sid, program, &arguments, false),
+            );
+        }
+        let definition = || {
+            let output = schtasks(&["/query", "/tn", &names[0], "/xml"]);
+            assert!(output.status.success() && !output.stdout.is_empty());
+            output.stdout
+        };
+        let original = definition();
+        let unchanged = || {
+            assert_eq!(listed(&divert), names);
+            assert!(definition() == original);
+            assert!(fs::read(&marker).unwrap() == choice);
+        };
+        for action in ["status", "disable", "enable"] {
+            let (ok, printed) = user.krot(program, config, &["elevation", action]);
+            assert!(!ok && printed.contains("учётн"), "standard user {action}");
+            assert!(!printed.contains("выключен") && !printed.contains("включён"));
+            if reregister {
+                // Even the marker's owner cannot overwrite or delete a foreign task.
+                let (ok, printed) = admin(action);
+                assert!(!ok && printed.contains("учётн"), "administrator {action}");
+                // The build directory contains another copy with a different task name.
+                assert!(!cli(config, &["elevation", action]).0);
+            } else {
+                let (ok, printed) = admin("status");
+                assert!(ok && printed.contains("включён"));
+            }
+            unchanged();
+        }
+        if reregister {
+            confirm_as_admin(program, config, &sid);
+            unchanged();
+            // Only a confirmed choice reaches the scheduler's foreign principal.
+            let run_error = || tasks::run(config, Kind::Divert).unwrap_err().to_string();
+            assert!(run_error().contains("учётн"));
+            fs::write(&marker, format!("P {sid}")).unwrap();
+            assert!(run_error().contains("не подтверждено"));
+            fs::write(&marker, &choice).unwrap();
+            unchanged();
+        }
+    }
 
     drop(cleanup);
-    assert!(listed(&format!("\\{}-", name(config))).is_empty());
+    for config in [&workspace.config, &other] {
+        assert!(listed(&prefix(config, "divert")).is_empty());
+    }
     workspace.remove();
 }
 

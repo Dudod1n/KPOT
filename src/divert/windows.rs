@@ -1090,37 +1090,43 @@ pub(super) fn launch(config: &Path, prompt: super::Prompt) -> Result<()> {
     if crate::service::installed() {
         return crate::service::request(config);
     }
-    use crate::tasks::{self, Kind};
+    use crate::tasks;
     let program = tasks::program()?;
     let path = config;
     let config = config
         .to_str()
         .filter(|path| !path.contains('"'))
         .context("Путь к конфигурации нельзя передать помощнику.")?;
-    // The SID is needed only to remember the rights: without it consent still works.
-    let sid = tasks::remembering(path).then(tasks::user_sid).transpose()?;
-    let remember = sid.is_some();
+    if !tasks::elevated() {
+        return launch_unelevated(config, prompt, |parameters| {
+            tasks::runas(program.as_os_str(), parameters, false)
+                .context("Права администратора не предоставлены: перехват не запущен.")
+        });
+    }
+    let sid = tasks::confirmation_sid(path);
     let mut arguments = vec!["--config", config, "divert"];
     if let Some(sid) = &sid {
         arguments.extend(["--remember", sid.as_str()]);
     }
-    if tasks::elevated() {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new(&program)
-            .args(&arguments)
-            .creation_flags(0x0800_0000 | 0x0000_0200)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .context("Не удалось запустить помощник перехвата.")?;
-        return Ok(());
-    }
-    if remember
-        && prompt != super::Prompt::Always
-        && tasks::registered(path, Kind::Divert, false).unwrap_or(false)
-        && tasks::run(path, Kind::Divert).is_ok()
-    {
+    std::process::Command::new(&program)
+        .args(&arguments)
+        .creation_flags(0x0800_0000 | 0x0000_0200)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("Не удалось запустить помощник перехвата.")?;
+    Ok(())
+}
+
+fn launch_unelevated(
+    config: &str,
+    prompt: super::Prompt,
+    request: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    use crate::tasks::{self, Kind};
+    let path = Path::new(config);
+    if prompt != super::Prompt::Always && tasks::run(path, Kind::Divert).is_ok() {
         return Ok(());
     }
     ensure!(
@@ -1128,11 +1134,29 @@ pub(super) fn launch(config: &Path, prompt: super::Prompt) -> Result<()> {
         "Права администратора для перехвата не сохранены: нажмите «Предоставить права…»."
     );
     let mut parameters = format!("--config \"{config}\" divert");
-    if let Some(sid) = &sid {
+    // The elevated helper may see a task that the filtered token could not see.
+    if let Some(sid) = tasks::confirmation_sid(path) {
         parameters.push_str(&format!(" --remember {sid}"));
     }
-    tasks::runas(program.as_os_str(), &parameters, false)
-        .context("Права администратора не предоставлены: перехват не запущен.")
+    request(&parameters)
+}
+
+#[test]
+fn if_needed_keeps_the_callers_sid_when_the_task_is_not_visible() {
+    use super::Prompt;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::new(directory.path().join("config.json")).unwrap();
+    let sid = crate::tasks::user_sid().unwrap();
+    std::fs::write(store.sidecar(".elevation-on"), format!("R {sid}")).unwrap();
+    let config = store.path.to_str().unwrap();
+    let mut parameters = String::new();
+    launch_unelevated(config, Prompt::IfNeeded, |args| {
+        parameters.push_str(args);
+        Ok(())
+    })
+    .unwrap();
+    assert!(parameters.ends_with(&format!(" divert --remember {sid}")));
+    assert!(launch_unelevated(config, Prompt::Never, |_| panic!("unexpected UAC")).is_err());
 }
 
 #[cfg(test)]

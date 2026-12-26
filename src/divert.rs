@@ -663,7 +663,6 @@ pub fn run(store: crate::config::Store, remember: Option<String>) -> anyhow::Res
     #[cfg(windows)]
     {
         let registration = if let Some(sid) = remember
-            && crate::tasks::remembering(&store.path)
             && crate::tasks::elevated()
             && crate::tasks::user_sid().is_ok_and(|own| own == sid)
         {
@@ -672,7 +671,7 @@ pub fn run(store: crate::config::Store, remember: Option<String>) -> anyhow::Res
             // Apart from interception: registering lists every task of the system.
             let path = store.path.clone();
             Some(std::thread::spawn(move || {
-                let _ = crate::tasks::register(&path, crate::tasks::Kind::Divert);
+                let _ = crate::tasks::register_after_consent(&path, &sid);
             }))
         } else {
             None
