@@ -1367,6 +1367,13 @@ fn a_standard_user_cannot_take_over_or_clear_the_administrators_elevation_choice
         if reregister {
             confirm_as_admin(program, config, &sid);
             unchanged();
+            // Only a confirmed choice reaches the scheduler's foreign principal.
+            let run_error = || tasks::run(config, Kind::Divert).unwrap_err().to_string();
+            assert!(run_error().contains("учётн"));
+            fs::write(&marker, format!("P {sid}")).unwrap();
+            assert!(run_error().contains("не подтверждено"));
+            fs::write(&marker, &choice).unwrap();
+            unchanged();
         }
     }
 

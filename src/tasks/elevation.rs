@@ -126,6 +126,12 @@ impl Choice {
     #[cfg(windows)]
     pub(super) fn for_removal(self, path: &Path, sid: &str) -> Result<Option<File>> {
         if self == Self::Missing {
+            ensure!(
+                Self::read(path, sid)
+                    .context("Не удалось проверить отметку перед удалением задания.")?
+                    == Self::Missing,
+                "Отметка запоминания прав изменилась."
+            );
             return Ok(None);
         }
         let file = self
@@ -275,6 +281,19 @@ mod tests {
             drop(held);
             assert!(fs::read(&marker).unwrap() == contents.as_bytes());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn removal_refuses_a_choice_created_while_scanning_tasks() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("config.json.elevation-on");
+        let sid = "S-1-5-21-1";
+        let missing = Choice::read(&marker, sid).unwrap();
+        assert!(missing.for_removal(&marker, sid).unwrap().is_none());
+        Choice::create(&marker, sid, true).unwrap();
+        assert!(missing.for_removal(&marker, sid).is_err());
+        assert_eq!(Choice::read(&marker, sid).unwrap(), Choice::Registered);
     }
 
     #[cfg(windows)]

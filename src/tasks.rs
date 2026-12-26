@@ -477,14 +477,25 @@ mod system {
         /// Check every copy before changing any of them, including the one /create
         /// would overwrite. A matching name alone says nothing about the principal.
         fn inspect(config: &Path) -> Result<Self> {
-            Self::prepare(config, None)
+            Self::prepare(config, None, false)
         }
 
-        fn prepare(config: &Path, registration: Option<Registration<'_>>) -> Result<Self> {
+        fn prepare(
+            config: &Path,
+            registration: Option<Registration<'_>>,
+            for_run: bool,
+        ) -> Result<Self> {
             let sid = user_sid().context("Не удалось определить учётную запись Windows.")?;
             let marker = crate::config::Store::new(config)?.sidecar(".elevation-on");
             let mut choice = Choice::read(&marker, &sid)
                 .context("Не удалось проверить отметку запоминания прав.")?;
+            // Background retries need no scheduler scan until consent is confirmed.
+            if for_run {
+                ensure!(
+                    matches!(choice, Choice::Registered | Choice::Legacy),
+                    "Запоминание прав не подтверждено."
+                );
+            }
             if let Some(Registration::AfterConsent(requested)) = registration {
                 ensure!(
                     requested == sid && choice != Choice::Missing,
@@ -540,18 +551,6 @@ mod system {
                 active: enabled.then_some(name),
                 other_copy,
             })
-        }
-
-        fn run(&self) -> Result<()> {
-            ensure!(
-                matches!(self.choice, Choice::Registered | Choice::Legacy),
-                "Запоминание прав не подтверждено."
-            );
-            start(
-                self.active
-                    .as_deref()
-                    .context("Нет активного задания перехвата.")?,
-            )
         }
 
         fn status(&self) -> &'static str {
@@ -690,7 +689,7 @@ mod system {
                 elevated(),
                 "Для регистрации задания перехвата нужны права администратора."
             );
-            Some(Divert::prepare(config, Some(registration))?)
+            Some(Divert::prepare(config, Some(registration), false)?)
         } else {
             None
         };
@@ -829,14 +828,13 @@ mod system {
     /// Starts the task of this copy; Windows applies its rights without asking.
     pub fn run(config: &Path, kind: Kind) -> Result<()> {
         if kind == Kind::Divert {
-            // Do not start schtasks on each background retry when there is no choice.
-            ensure!(
-                crate::config::Store::new(config)?
-                    .sidecar(".elevation-on")
-                    .try_exists()?,
-                "Запоминание прав не подтверждено."
+            let state = Divert::prepare(config, None, true)?;
+            return start(
+                state
+                    .active
+                    .as_deref()
+                    .context("Нет активного задания перехвата.")?,
             );
-            return Divert::inspect(config)?.run();
         }
         start(&names(config, kind)?.1)
     }
