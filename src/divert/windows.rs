@@ -1098,8 +1098,7 @@ pub(super) fn launch(config: &Path, prompt: super::Prompt) -> Result<()> {
         .filter(|path| !path.contains('"'))
         .context("Путь к конфигурации нельзя передать помощнику.")?;
     // The SID is needed only to remember the rights: without it consent still works.
-    let sid = tasks::remembering(path).then(tasks::user_sid).transpose()?;
-    let remember = sid.is_some();
+    let sid = tasks::remembering_sid(path);
     let mut arguments = vec!["--config", config, "divert"];
     if let Some(sid) = &sid {
         arguments.extend(["--remember", sid.as_str()]);
@@ -1116,11 +1115,7 @@ pub(super) fn launch(config: &Path, prompt: super::Prompt) -> Result<()> {
             .context("Не удалось запустить помощник перехвата.")?;
         return Ok(());
     }
-    if remember
-        && prompt != super::Prompt::Always
-        && tasks::registered(path, Kind::Divert, false).unwrap_or(false)
-        && tasks::run(path, Kind::Divert).is_ok()
-    {
+    if sid.is_some() && prompt != super::Prompt::Always && tasks::run(path, Kind::Divert).is_ok() {
         return Ok(());
     }
     ensure!(

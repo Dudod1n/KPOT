@@ -1,0 +1,194 @@
+//! Portable elevation belongs to one Windows account. The marker records the choice,
+//! not the rights: only the scheduler can confirm the task and its principal.
+use anyhow::{Context, Result, ensure};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::{
+    fs::File,
+    io::{ErrorKind, Read, Seek, Write},
+    path::Path,
+};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Choice {
+    Missing,
+    Legacy,
+    Pending,
+    Registered,
+}
+
+impl Choice {
+    pub(super) fn read(path: &Path, sid: &str) -> Result<Self> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => Self::parse(&File::open(path)?, sid),
+            Ok(_) => anyhow::bail!("Не удалось прочитать отметку запоминания прав."),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::Missing),
+            Err(error) => Err(error).context("Не удалось прочитать отметку запоминания прав."),
+        }
+    }
+
+    fn parse(file: &File, sid: &str) -> Result<Self> {
+        // Even a malformed marker must never be treated as an absent choice.
+        let mut bytes = Vec::new();
+        file.take(256).read_to_end(&mut bytes)?;
+        if bytes.is_empty() {
+            return Ok(Self::Legacy);
+        }
+        let (state, owner) = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.split_once(' '))
+            .context("Не удалось определить владельца отметки запоминания прав.")?;
+        ensure!(
+            owner == sid,
+            "Отметка запоминания прав другой учётной записи Windows или повреждена."
+        );
+        match state {
+            "pending" => Ok(Self::Pending),
+            "registered" => Ok(Self::Registered),
+            _ => anyhow::bail!("Не удалось определить состояние запоминания прав."),
+        }
+    }
+
+    pub(super) fn create(path: &Path, sid: &str, has_task: bool) -> Result<()> {
+        let state = if has_task { "registered" } else { "pending" };
+        write!(File::create_new(path)?, "{state} {sid}")?;
+        Ok(())
+    }
+
+    pub(super) fn confirm(self, path: &Path, sid: &str) -> Result<()> {
+        if self == Self::Pending {
+            let mut options = File::options();
+            #[cfg(windows)]
+            options
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            let mut file = options.read(true).write(true).open(path)?;
+            // Check the handle we will write through, even if the path changed after inspection.
+            #[cfg(windows)]
+            ensure!(
+                file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "Отметка запоминания прав не должна быть ссылкой."
+            );
+            ensure!(
+                Self::parse(&file, sid)? == self,
+                "Отметка запоминания прав изменилась."
+            );
+            file.rewind()?;
+            write!(file, "registered {sid}")?;
+        }
+        Ok(())
+    }
+
+    /// The caller has already checked the principals of *all* visible copies.
+    pub(super) fn check(self, has_task: bool) -> Result<()> {
+        ensure!(
+            has_task || matches!(self, Self::Missing | Self::Pending),
+            "Не удалось подтвердить задание и учётную запись Windows для запоминания прав."
+        );
+        Ok(())
+    }
+}
+
+/// Read the principal, never the author of the registration or a trigger's UserId.
+/// schtasks serializes a single Principal with an optional id and indented child elements.
+pub(super) fn principal(xml: &str) -> Result<&str> {
+    let principal = xml
+        .split_once("<Principals>")
+        .and_then(|(_, rest)| rest.split_once("</Principals>"))
+        .map(|(body, _)| body.trim())
+        .filter(|body| {
+            (body.starts_with("<Principal ") || body.starts_with("<Principal>"))
+                && body.ends_with("</Principal>")
+                && body.matches("<Principal").count() == 1
+                && body.matches("<UserId>").count() == 1
+                && !body.contains("<GroupId>")
+        })
+        .and_then(|body| body.split_once("<UserId>"))
+        .and_then(|(_, rest)| rest.split_once("</UserId>"))
+        .map(|(user, _)| user.trim())
+        .filter(|user| !user.contains(['<', '\0', '\u{fffd}']))
+        // A bare user name can refer to a local account or a domain account.
+        .filter(|user| {
+            user.starts_with("S-1-")
+                || user.split_once('\\').is_some_and(|(domain, name)| {
+                    !domain.is_empty() && !name.is_empty() && !name.contains('\\')
+                })
+        });
+    principal.context("Не удалось определить учётную запись задания перехвата.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn only_a_pending_choice_can_be_cancelled_before_the_task_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("config.json.elevation-on");
+        let sid = "S-1-5-21-1";
+        let read = || Choice::read(&marker, sid);
+        assert_eq!(read().unwrap(), Choice::Missing);
+        Choice::create(&marker, sid, false).unwrap();
+        assert_eq!(read().unwrap(), Choice::Pending);
+        read().unwrap().check(false).unwrap();
+        assert!(Choice::read(&marker, "S-1-5-21-2").is_err());
+        assert!(Choice::create(&marker, "S-1-5-21-2", true).is_err());
+        assert_eq!(read().unwrap(), Choice::Pending);
+        assert!(Choice::Pending.confirm(&marker, "S-1-5-21-2").is_err());
+        read().unwrap().confirm(&marker, sid).unwrap();
+        assert_eq!(read().unwrap(), Choice::Registered);
+        assert!(read().unwrap().check(false).is_err());
+        read().unwrap().check(true).unwrap();
+        fs::write(&marker, b"").unwrap();
+        assert_eq!(read().unwrap(), Choice::Legacy);
+        assert!(read().unwrap().check(false).is_err());
+        read().unwrap().check(true).unwrap();
+        read().unwrap().confirm(&marker, sid).unwrap();
+        assert!(fs::read(&marker).unwrap().is_empty());
+        for invalid in [b"broken".as_slice(), b"broken S-1-5-21-1", b"\xff"] {
+            fs::write(&marker, invalid).unwrap();
+            assert!(read().is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn confirmation_does_not_follow_a_replaced_pending_marker() {
+        if !crate::tasks::elevated() {
+            return; // Windows normally requires elevation to create a symbolic link.
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("config.json.elevation-on");
+        let target = directory.path().join("target");
+        let sid = "S-1-5-21-1";
+        Choice::create(&marker, sid, false).unwrap();
+        let pending = Choice::read(&marker, sid).unwrap();
+        fs::rename(&marker, &target).unwrap();
+        std::os::windows::fs::symlink_file(&target, &marker).unwrap();
+        assert!(pending.confirm(&marker, sid).is_err());
+        assert_eq!(Choice::read(&target, sid).unwrap(), Choice::Pending);
+    }
+
+    #[test]
+    fn task_identity_comes_from_one_principal_only() {
+        let xml = |body: &str| {
+            format!(
+                "<Task><Triggers><LogonTrigger><UserId>other</UserId></LogonTrigger></Triggers>\
+                 <Principals>\r\n  {body}\r\n</Principals></Task>"
+            )
+        };
+        let user = r#"<Principal id="Author"><UserId>DOMAIN\user</UserId></Principal>"#;
+        assert_eq!(principal(&xml(user)).unwrap(), r"DOMAIN\user");
+        assert!(principal(&xml("<Principal><UserId>user</UserId></Principal>")).is_err());
+        assert!(principal(&xml("")).is_err());
+        assert!(principal(&xml(&user.repeat(2))).is_err());
+        assert!(principal(&xml("<Principal><GroupId>group</GroupId></Principal>")).is_err());
+        let task = crate::tasks::task_xml(crate::tasks::Kind::Divert, "S-1-5-21-1", "krot", "");
+        assert_eq!(principal(&task).unwrap(), "S-1-5-21-1");
+    }
+}

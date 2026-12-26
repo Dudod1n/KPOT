@@ -58,29 +58,8 @@ pub fn program() -> std::io::Result<PathBuf> {
     Ok(current)
 }
 
-fn choice(config: &Path) -> anyhow::Result<PathBuf> {
-    Ok(crate::config::Store::new(config)?.sidecar(".elevation-on"))
-}
-
-/// The user has turned remembering on with `krot-cli elevation enable`. It is off unless
-/// asked for: the task runs КРОТ from its directory with administrator rights and no question.
-pub fn remembering(config: &Path) -> bool {
-    choice(config).is_ok_and(|path| path.exists())
-}
-
-/// The choice survives later consents until it is changed again.
-pub fn set_remembering(config: &Path, enabled: bool) -> anyhow::Result<()> {
-    let path = choice(config)?;
-    if enabled {
-        std::fs::write(&path, b"")?;
-    } else {
-        match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error)?,
-            _ => {}
-        }
-    }
-    Ok(())
-}
+#[cfg(any(windows, test))]
+mod elevation;
 
 /// Every task of this configuration and kind, whichever copy of КРОТ registered it.
 #[cfg(any(windows, test))]
@@ -180,10 +159,9 @@ fn task_xml(kind: Kind, user: &str, command: &str, arguments: &str) -> String {
     )
 }
 
-/// `schtasks /query /xml` output of a task that Windows will not start.
 #[cfg(any(windows, test))]
-fn disabled(output: &[u8]) -> bool {
-    let text = if output.len() >= 2 && output.len().is_multiple_of(2) && output.contains(&0) {
+fn task_text(output: &[u8]) -> String {
+    if output.len() >= 2 && output.len().is_multiple_of(2) && output.contains(&0) {
         let units: Vec<u16> = output
             .as_chunks::<2>()
             .0
@@ -193,7 +171,12 @@ fn disabled(output: &[u8]) -> bool {
         String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(output).into_owned()
-    };
+    }
+}
+
+/// `schtasks /query /xml` output of a task that Windows will not start.
+#[cfg(any(windows, test))]
+fn disabled(text: &str) -> bool {
     text.split_whitespace()
         .collect::<String>()
         .contains("<Enabled>false</Enabled>")
@@ -211,8 +194,9 @@ fn listed_names(output: &str) -> Vec<String> {
 
 #[cfg(windows)]
 pub use system::{
-    copies, elevated, register, registered, remove_program_tasks, run, runas, unregister,
-    unregister_others, unregister_own, user_sid,
+    copies, elevated, elevation_status, register, register_after_consent, registered, remembering,
+    remembering_sid, remove_program_tasks, run, runas, unregister, unregister_others,
+    unregister_own, user_sid,
 };
 
 /// Administrator rights exist only on Windows.
@@ -228,14 +212,18 @@ pub fn registered(_config: &Path, _kind: Kind, _any_copy: bool) -> anyhow::Resul
 
 #[cfg(windows)]
 mod system {
-    use super::*;
+    use super::{
+        elevation::{Choice, principal},
+        *,
+    };
     use anyhow::{Context, Result, bail, ensure};
     use std::{io::Write, os::windows::process::CommandExt, process::Command};
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree},
         Security::{
-            Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_ELEVATION,
-            TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+            Authorization::ConvertSidToStringSidW, GetTokenInformation, LookupAccountNameW, PSID,
+            SECURITY_MAX_SID_SIZE, SidTypeUser, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+            TokenElevation, TokenUser,
         },
         System::Threading::{
             GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
@@ -316,10 +304,16 @@ mod system {
             std::io::Error::last_os_error()
         );
         let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+        // SAFETY: TokenUser returned the SID in the live buffer above.
+        unsafe { sid_string(user.User.Sid) }
+    }
+
+    /// The caller must supply a valid SID for the duration of this call.
+    unsafe fn sid_string(sid: PSID) -> Result<String> {
         let mut text = std::ptr::null_mut();
-        // SAFETY: the SID points into `buffer`; the string is released with LocalFree.
+        // SAFETY: the caller keeps the SID alive; the string is released with LocalFree.
         ensure!(
-            unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } != 0,
+            unsafe { ConvertSidToStringSidW(sid, &mut text) } != 0,
             std::io::Error::last_os_error()
         );
         let sid = unsafe {
@@ -329,6 +323,39 @@ mod system {
             sid
         }?;
         Ok(sid)
+    }
+
+    /// Depending on the Windows version, schtasks prints a SID or an account name.
+    fn principal_sid(user: &str) -> Result<String> {
+        if user.starts_with("S-1-") {
+            return Ok(user.to_owned());
+        }
+        let name: Vec<_> = user
+            .replace("&amp;", "&")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut sid = [0u64; (SECURITY_MAX_SID_SIZE as usize).div_ceil(8)];
+        let mut domain = [0u16; 256];
+        let (mut bytes, mut length, mut kind) = (SECURITY_MAX_SID_SIZE, domain.len() as u32, 0);
+        // SAFETY: the account name is terminated, buffers have the supplied capacities.
+        let found = unsafe {
+            LookupAccountNameW(
+                std::ptr::null(),
+                name.as_ptr(),
+                sid.as_mut_ptr().cast(),
+                &mut bytes,
+                domain.as_mut_ptr(),
+                &mut length,
+                &mut kind,
+            )
+        };
+        ensure!(
+            found != 0 && kind == SidTypeUser,
+            "Не удалось определить учётную запись задания перехвата."
+        );
+        // SAFETY: LookupAccountNameW returned the account SID in this buffer.
+        unsafe { sid_string(sid.as_mut_ptr().cast()) }
     }
 
     /// The Windows directory from the system, not from the environment, which the user sets.
@@ -428,20 +455,144 @@ mod system {
             .collect())
     }
 
+    struct Divert {
+        sid: String,
+        marker: PathBuf,
+        choice: Choice,
+        tasks: Vec<String>,
+        enabled: bool,
+    }
+
+    impl Divert {
+        /// Check every copy before changing any of them, including the one /create
+        /// would overwrite. A matching name alone says nothing about the principal.
+        fn inspect(config: &Path) -> Result<Self> {
+            let sid = user_sid().context("Не удалось определить учётную запись Windows.")?;
+            let marker = crate::config::Store::new(config)?.sidecar(".elevation-on");
+            let choice = Choice::read(&marker, &sid)
+                .context("Не удалось проверить отметку запоминания прав.")?;
+            let (prefix, name) = names(config, Kind::Divert)?;
+            let tasks = listed(&prefix)?;
+            let mut enabled = false;
+            for task in &tasks {
+                let output = schtasks(&["/query", "/tn", task, "/xml"])?;
+                ensure!(
+                    output.status.success(),
+                    "Не удалось прочитать задание перехвата Windows."
+                );
+                let xml = task_text(&output.stdout);
+                ensure!(
+                    principal_sid(principal(&xml)?)? == sid,
+                    "Задание перехвата принадлежит другой учётной записи Windows."
+                );
+                if task.eq_ignore_ascii_case(&name) {
+                    enabled =
+                        !disabled(&xml) && xml.contains("<RunLevel>HighestAvailable</RunLevel>");
+                }
+            }
+            choice.check(!tasks.is_empty())?;
+            Ok(Self {
+                sid,
+                marker,
+                choice,
+                tasks,
+                enabled,
+            })
+        }
+
+        fn status(&self) -> &'static str {
+            if self.enabled && self.choice != Choice::Missing {
+                "включён."
+            } else if !self.tasks.is_empty() {
+                "выключен. Задание планировщика с правами администратора осталось. Удалите его: krot-cli elevation disable."
+            } else if self.choice == Choice::Pending {
+                "права запомнятся при следующем подтверждении запроса Windows («Предоставить права…»)."
+            } else {
+                "выключен."
+            }
+        }
+    }
+
+    pub fn elevation_status(config: &Path, action: &str) -> Result<&'static str> {
+        let state = Divert::inspect(config)?;
+        match action {
+            "enable" => {
+                if state.choice == Choice::Missing {
+                    Choice::create(&state.marker, &state.sid, !state.tasks.is_empty())
+                        .context("Не удалось создать отметку запоминания прав.")?;
+                }
+                if elevated() {
+                    register_after_consent(config, &state.sid)?;
+                }
+                Ok(Divert::inspect(config)?.status())
+            }
+            "disable" => {
+                remove(state.tasks, None, true)?;
+                let (prefix, _) = names(config, Kind::Divert)?;
+                ensure!(
+                    listed(&prefix)?.is_empty(),
+                    "Задание перехвата Windows осталось."
+                );
+                ensure!(
+                    Choice::read(&state.marker, &state.sid)? == state.choice,
+                    "Отметка запоминания прав изменилась."
+                );
+                if state.choice != Choice::Missing {
+                    std::fs::remove_file(state.marker)
+                        .context("Не удалось удалить отметку запоминания прав.")?;
+                }
+                Ok("выключен.")
+            }
+            _ => Ok(state.status()),
+        }
+    }
+
+    pub fn remembering_sid(config: &Path) -> Option<String> {
+        // Do not start schtasks on each background retry when there is no choice.
+        if !crate::config::Store::new(config)
+            .ok()?
+            .sidecar(".elevation-on")
+            .exists()
+        {
+            return None;
+        }
+        let state = Divert::inspect(config).ok()?;
+        (state.choice != Choice::Missing).then_some(state.sid)
+    }
+
+    pub fn remembering(config: &Path) -> bool {
+        remembering_sid(config).is_some()
+    }
+
+    fn task_names(config: &Path, kind: Kind) -> Result<Vec<String>> {
+        if kind == Kind::Divert {
+            return Ok(Divert::inspect(config)?.tasks);
+        }
+        listed(&names(config, kind)?.0)
+    }
+
     /// The task of this copy exists and is enabled, or with `any_copy` a task of any copy exists.
     pub fn registered(config: &Path, kind: Kind, any_copy: bool) -> Result<bool> {
+        if kind == Kind::Divert {
+            let state = Divert::inspect(config)?;
+            return Ok(if any_copy {
+                !state.tasks.is_empty()
+            } else {
+                state.enabled
+            });
+        }
         let (prefix, name) = names(config, kind)?;
         if any_copy {
             return Ok(!listed(&prefix)?.is_empty());
         }
         let output = schtasks(&["/query", "/tn", &name, "/xml"])?;
-        Ok(output.status.success() && !disabled(&output.stdout))
+        Ok(output.status.success() && !disabled(&task_text(&output.stdout)))
     }
 
     /// Whether a task of this copy exists, enabled or not, and whether tasks of other copies do.
     pub fn copies(config: &Path, kind: Kind) -> Result<(bool, bool)> {
-        let (prefix, name) = names(config, kind)?;
-        let listed = listed(&prefix)?;
+        let (_, name) = names(config, kind)?;
+        let listed = task_names(config, kind)?;
         let own = listed.iter().any(|task| task.eq_ignore_ascii_case(&name));
         Ok((own, listed.len() > usize::from(own)))
     }
@@ -449,6 +600,14 @@ mod system {
     /// Removes the task of this copy only.
     pub fn unregister_own(config: &Path, kind: Kind) -> Result<()> {
         let (_, name) = names(config, kind)?;
+        if kind == Kind::Divert {
+            ensure!(
+                task_names(config, kind)?
+                    .iter()
+                    .any(|task| task.eq_ignore_ascii_case(&name)),
+                "Не удалось подтвердить задание перехвата Windows."
+            );
+        }
         ensure!(
             schtasks(&["/delete", "/tn", &name, "/f"])?.status.success(),
             "Не удалось удалить задание планировщика Windows {name}."
@@ -459,7 +618,31 @@ mod system {
     /// Registers the task for the current user and copy, replacing the tasks of other copies.
     /// `Divert` needs administrator rights: call it from an elevated process.
     pub fn register(config: &Path, kind: Kind) -> Result<()> {
+        register_task(config, kind, None)
+    }
+
+    pub fn register_after_consent(config: &Path, sid: &str) -> Result<()> {
+        register_task(config, Kind::Divert, Some(sid))
+    }
+
+    fn register_task(config: &Path, kind: Kind, requested: Option<&str>) -> Result<()> {
         let (prefix, name) = names(config, kind)?;
+        let state = if kind == Kind::Divert {
+            ensure!(
+                elevated(),
+                "Для регистрации задания перехвата нужны права администратора."
+            );
+            let state = Divert::inspect(config)?;
+            if let Some(sid) = requested {
+                ensure!(
+                    sid == state.sid && state.choice != Choice::Missing,
+                    "Запоминание прав не подтверждено для этой учётной записи Windows."
+                );
+            }
+            Some(state)
+        } else {
+            None
+        };
         let config = crate::config::Store::new(config)?.path;
         let executable = program()?;
         let command = executable
@@ -495,7 +678,17 @@ mod system {
             .to_str()
             .context("Путь временного файла не является корректным Unicode.")?
             .to_owned();
-        let output = schtasks(&["/create", "/tn", &name, "/xml", &path, "/f"])?;
+        let mut arguments = vec!["/create", "/tn", &name, "/xml", &path];
+        // Never force an overwrite when the task was not visible for inspection.
+        if state.as_ref().is_none_or(|state| {
+            state
+                .tasks
+                .iter()
+                .any(|task| task.eq_ignore_ascii_case(&name))
+        }) {
+            arguments.push("/f");
+        }
+        let output = schtasks(&arguments)?;
         if !output.status.success() {
             bail!(
                 "Планировщик заданий Windows не создал задание: {}",
@@ -503,7 +696,12 @@ mod system {
             );
         }
         // The task exists by now: failing to clear the tasks of other copies is no failure.
-        let _ = remove(&prefix, Some(&name), false);
+        if let Some(state) = state {
+            state.choice.confirm(&state.marker, &state.sid)?;
+            let _ = remove(state.tasks, Some(&name), false);
+        } else if let Ok(tasks) = listed(&prefix) {
+            let _ = remove(tasks, Some(&name), false);
+        }
         Ok(())
     }
 
@@ -511,18 +709,17 @@ mod system {
     /// the user's deletion: with `consent` Windows then asks for administrator rights. The
     /// helper's task is always registered so, a logon task when an older КРОТ ran elevated.
     pub fn unregister(config: &Path, kind: Kind, consent: bool) -> Result<()> {
-        let (prefix, _) = names(config, kind)?;
-        remove(&prefix, None, consent)
+        remove(task_names(config, kind)?, None, consent)
     }
 
     /// Removes the tasks of the other copies, which `register` leaves where they refuse.
     pub fn unregister_others(config: &Path, kind: Kind, consent: bool) -> Result<()> {
-        let (prefix, name) = names(config, kind)?;
-        remove(&prefix, Some(&name), consent)
+        let (_, name) = names(config, kind)?;
+        remove(task_names(config, kind)?, Some(&name), consent)
     }
 
-    fn remove(prefix: &str, keep: Option<&str>, consent: bool) -> Result<()> {
-        for name in listed(prefix)? {
+    fn remove(tasks: Vec<String>, keep: Option<&str>, consent: bool) -> Result<()> {
+        for name in tasks {
             if keep.is_some_and(|keep| keep.eq_ignore_ascii_case(&name))
                 || schtasks(&["/delete", "/tn", &name, "/f"])?.status.success()
             {
@@ -564,6 +761,13 @@ mod system {
     /// Starts the task of this copy; Windows applies its rights without asking.
     pub fn run(config: &Path, kind: Kind) -> Result<()> {
         let (_, name) = names(config, kind)?;
+        if kind == Kind::Divert {
+            let state = Divert::inspect(config)?;
+            ensure!(
+                state.enabled && state.choice != Choice::Missing,
+                "Запоминание прав не подтверждено."
+            );
+        }
         let output = schtasks(&["/run", "/tn", &name])?;
         ensure!(
             output.status.success(),
@@ -635,24 +839,10 @@ mod tests {
     fn disabled_tasks_are_recognised_in_utf8_and_utf16() {
         let enabled = "<Settings>\r\n  <Enabled>true</Enabled>\r\n</Settings>";
         let off = "<Settings>\r\n  <Enabled>false</Enabled>\r\n</Settings>";
-        assert!(!disabled(enabled.as_bytes()));
-        assert!(disabled(off.as_bytes()));
+        assert!(!disabled(&task_text(enabled.as_bytes())));
+        assert!(disabled(&task_text(off.as_bytes())));
         let utf16: Vec<u8> = off.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert!(disabled(&utf16));
-    }
-
-    #[test]
-    fn remembering_is_off_until_asked_for_and_persists_per_configuration() {
-        let directory = tempfile::tempdir().unwrap();
-        let config = directory.path().join("config.json");
-        assert!(!remembering(&config));
-        set_remembering(&config, true).unwrap();
-        set_remembering(&config, true).unwrap();
-        assert!(remembering(&config));
-        assert!(!remembering(&directory.path().join("other.json")));
-        set_remembering(&config, false).unwrap();
-        set_remembering(&config, false).unwrap();
-        assert!(!remembering(&config));
+        assert!(disabled(&task_text(&utf16)));
     }
 
     #[test]
