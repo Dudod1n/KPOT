@@ -1259,10 +1259,27 @@ fn elevation_requires_a_readable_choice_and_a_confirmed_task_after_consent() {
     assert!(!marker.try_exists().unwrap());
     assert!(listed(&divert).is_empty());
 
-    fs::write(&marker, &choice).unwrap();
+    // A task removed manually can only be recreated by an explicit elevated
+    // enable from its owner. An automatic helper must not undo the deletion.
+    assert!(elevation("enable").0);
+    assert!(fs::read(&marker).unwrap() == choice);
+    assert!(
+        schtasks(&["/delete", "/tn", &names[0], "/f"])
+            .status
+            .success()
+    );
     reject(elevation("status"));
     reject(elevation("disable"));
+    confirm_as_admin(env!("CARGO_BIN_EXE_krot-cli").as_ref(), &config, &sid);
+    assert!(listed(&divert).is_empty());
     assert!(fs::read(&marker).unwrap() == choice);
+    let (ok, printed) = elevation("enable");
+    assert!(ok && printed.contains("включён"));
+    assert_eq!(listed(&divert), names);
+    assert!(fs::read(&marker).unwrap() == choice);
+    assert!(elevation("disable").0);
+    assert!(listed(&divert).is_empty());
+    assert!(!marker.try_exists().unwrap());
 }
 
 #[test]

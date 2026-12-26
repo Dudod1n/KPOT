@@ -456,10 +456,18 @@ mod system {
             .collect())
     }
 
+    #[derive(Clone, Copy)]
+    enum Registration<'a> {
+        TaskOnly,
+        AfterConsent(&'a str),
+        ElevatedEnable,
+    }
+
     pub(crate) struct Divert {
         pub(crate) sid: String,
         marker: PathBuf,
         choice: Choice,
+        reservation: Option<std::fs::File>,
         tasks: Vec<String>,
         active: Option<String>,
     }
@@ -468,10 +476,27 @@ mod system {
         /// Check every copy before changing any of them, including the one /create
         /// would overwrite. A matching name alone says nothing about the principal.
         fn inspect(config: &Path) -> Result<Self> {
+            Self::prepare(config, None)
+        }
+
+        fn prepare(config: &Path, registration: Option<Registration<'_>>) -> Result<Self> {
             let sid = user_sid().context("Не удалось определить учётную запись Windows.")?;
             let marker = crate::config::Store::new(config)?.sidecar(".elevation-on");
-            let choice = Choice::read(&marker, &sid)
+            let mut choice = Choice::read(&marker, &sid)
                 .context("Не удалось проверить отметку запоминания прав.")?;
+            if let Some(Registration::AfterConsent(requested)) = registration {
+                ensure!(
+                    requested == sid && choice != Choice::Missing,
+                    "Запоминание прав не подтверждено для этой учётной записи Windows."
+                );
+            }
+            // Hold the verified marker throughout the scan, /create and cleanup.
+            // Another account must not replace the choice between inspection and /f.
+            let mut reservation = if registration.is_some() {
+                choice.for_confirmation(&marker, &sid)?
+            } else {
+                None
+            };
             let (prefix, name) = names(config, Kind::Divert)?;
             let tasks = listed(&prefix)?;
             let mut enabled = false;
@@ -491,11 +516,22 @@ mod system {
                         !disabled(&xml) && xml.contains("<RunLevel>HighestAvailable</RunLevel>");
                 }
             }
-            choice.check(!tasks.is_empty())?;
+            let explicit = matches!(registration, Some(Registration::ElevatedEnable));
+            // Only the owner's explicit elevated enable can recreate a manually
+            // deleted task. With an empty list /create will never use /f.
+            if !explicit || choice != Choice::Registered {
+                choice.check(!tasks.is_empty())?;
+            }
+            if explicit && choice == Choice::Missing {
+                choice = Choice::create(&marker, &sid, !tasks.is_empty())
+                    .context("Не удалось создать отметку запоминания прав.")?;
+                reservation = choice.for_confirmation(&marker, &sid)?;
+            }
             Ok(Self {
                 sid,
                 marker,
                 choice,
+                reservation,
                 tasks,
                 active: enabled.then_some(name),
             })
@@ -527,17 +563,19 @@ mod system {
     }
 
     pub fn elevation_status(config: &Path, action: &str) -> Result<&'static str> {
-        let state = Divert::inspect(config)?;
+        if action == "enable" && elevated() {
+            register_task(config, Kind::Divert, Registration::ElevatedEnable)?;
+            return Ok(Divert::inspect(config)?.status());
+        }
+        let mut state = Divert::inspect(config)?;
         match action {
             "enable" => {
                 if state.choice == Choice::Missing {
-                    Choice::create(&state.marker, &state.sid, !state.tasks.is_empty())
-                        .context("Не удалось создать отметку запоминания прав.")?;
+                    state.choice =
+                        Choice::create(&state.marker, &state.sid, !state.tasks.is_empty())
+                            .context("Не удалось создать отметку запоминания прав.")?;
                 }
-                if elevated() {
-                    register_after_consent(config, &state.sid)?;
-                }
-                Ok(Divert::inspect(config)?.status())
+                Ok(state.status())
             }
             "disable" => {
                 let marker = state.choice.for_removal(&state.marker, &state.sid)?;
@@ -633,28 +671,21 @@ mod system {
     /// Registers the task for the current user and copy, replacing the tasks of other copies.
     /// `Divert` needs administrator rights: call it from an elevated process.
     pub fn register(config: &Path, kind: Kind) -> Result<()> {
-        register_task(config, kind, None)
+        register_task(config, kind, Registration::TaskOnly)
     }
 
     pub fn register_after_consent(config: &Path, sid: &str) -> Result<()> {
-        register_task(config, Kind::Divert, Some(sid))
+        register_task(config, Kind::Divert, Registration::AfterConsent(sid))
     }
 
-    fn register_task(config: &Path, kind: Kind, requested: Option<&str>) -> Result<()> {
+    fn register_task(config: &Path, kind: Kind, registration: Registration<'_>) -> Result<()> {
         let (prefix, name) = names(config, kind)?;
         let state = if kind == Kind::Divert {
             ensure!(
                 elevated(),
                 "Для регистрации задания перехвата нужны права администратора."
             );
-            let state = Divert::inspect(config)?;
-            if let Some(sid) = requested {
-                ensure!(
-                    sid == state.sid && state.choice != Choice::Missing,
-                    "Запоминание прав не подтверждено для этой учётной записи Windows."
-                );
-            }
-            Some(state)
+            Some(Divert::prepare(config, Some(registration))?)
         } else {
             None
         };
@@ -671,13 +702,11 @@ mod system {
                 .into(),
             kind.command().into(),
         ]);
-        // Reserve the pending marker before /create. Even a failed write or sync
-        // must not leave the task available without a confirmed choice.
-        let pending = match &state {
-            Some(state) => state.choice.for_confirmation(&state.marker, &state.sid)?,
-            None => None,
-        };
-        let xml = task_xml(kind, &user_sid()?, command, &arguments, pending.is_none());
+        // Even a failed write or sync must not leave an unconfirmed task available.
+        let pending = state
+            .as_ref()
+            .is_some_and(|state| state.choice == Choice::Pending);
+        let xml = task_xml(kind, &user_sid()?, command, &arguments, !pending);
         // `schtasks` reads the definition by its path later. An elevated process keeps it in the
         // system temporary directory, where users create files but cannot change or rename
         // those of others: the user's own one would let any program of theirs swap it.
@@ -717,9 +746,13 @@ mod system {
             );
         }
         // The task exists by now: failing to clear the tasks of other copies is no failure.
-        if let Some(state) = state {
-            if let Some(mut file) = pending {
-                Choice::confirm(&mut file, &state.sid)
+        if let Some(mut state) = state {
+            if pending {
+                let file = state
+                    .reservation
+                    .as_mut()
+                    .context("Не открыта отметка запоминания прав.")?;
+                Choice::confirm(file, &state.sid)
                     .context("Не удалось подтвердить отметку запоминания прав.")?;
                 ensure!(
                     schtasks(&["/change", "/tn", &name, "/enable"])?

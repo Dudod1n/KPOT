@@ -60,9 +60,25 @@ impl Choice {
         }
     }
 
-    pub(super) fn create(path: &Path, sid: &str, has_task: bool) -> Result<()> {
-        let state = if has_task { "registered" } else { "pending" };
-        write!(File::create_new(path)?, "{state} {sid}")?;
+    pub(super) fn create(path: &Path, sid: &str, has_task: bool) -> Result<Self> {
+        let (choice, state) = if has_task {
+            (Self::Registered, "registered")
+        } else {
+            (Self::Pending, "pending")
+        };
+        Self::publish(path, |file| write!(file, "{state} {sid}"))?;
+        Ok(choice)
+    }
+
+    // A failed write must never publish an empty (legacy) marker.
+    fn publish(path: &Path, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> Result<()> {
+        let parent = path
+            .parent()
+            .context("Нет каталога для отметки запоминания прав.")?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        write(file.as_file_mut())?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path)?;
         Ok(())
     }
 
@@ -87,12 +103,16 @@ impl Choice {
     }
 
     pub(super) fn for_confirmation(self, path: &Path, sid: &str) -> Result<Option<File>> {
-        if self != Self::Pending {
+        if self == Self::Missing {
             return Ok(None);
         }
-        self.reserve(path, sid, File::options().read(true).write(true))
-            .map(Some)
-            .context("Не удалось открыть отметку запоминания прав для записи.")
+        self.reserve(
+            path,
+            sid,
+            File::options().read(true).write(self == Self::Pending),
+        )
+        .map(Some)
+        .context("Не удалось проверить отметку запоминания прав перед регистрацией.")
     }
 
     pub(super) fn confirm(file: &mut File, sid: &str) -> Result<()> {
@@ -182,6 +202,20 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn a_failed_write_leaves_no_marker_and_allows_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("config.json.elevation-on");
+        let result = Choice::publish(&marker, |file| {
+            file.write_all(b"pending ")?;
+            Err(ErrorKind::StorageFull.into())
+        });
+        assert!(result.is_err());
+        assert!(fs::read_dir(directory.path()).unwrap().next().is_none());
+        Choice::create(&marker, "S-1-5-21-1", false).unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), b"pending S-1-5-21-1");
+    }
+
+    #[test]
     fn only_a_pending_choice_can_be_cancelled_before_the_task_exists() {
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("config.json.elevation-on");
@@ -213,17 +247,30 @@ mod tests {
         assert_eq!(read().unwrap(), Choice::Legacy);
         assert!(read().unwrap().check(false).is_err());
         read().unwrap().check(true).unwrap();
-        assert!(
-            read()
-                .unwrap()
-                .for_confirmation(&marker, sid)
-                .unwrap()
-                .is_none()
-        );
         assert!(fs::read(&marker).unwrap().is_empty());
         for invalid in [b"broken".as_slice(), b"broken S-1-5-21-1", b"\xff"] {
             fs::write(&marker, invalid).unwrap();
             assert!(read().is_err());
+        }
+    }
+
+    #[test]
+    fn registration_rechecks_and_holds_an_existing_choice_without_rewriting_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("config.json.elevation-on");
+        let sid = "S-1-5-21-1";
+        for contents in ["", "registered S-1-5-21-1"] {
+            fs::write(&marker, contents).unwrap();
+            let choice = Choice::read(&marker, sid).unwrap();
+            fs::write(&marker, "registered S-1-5-21-2").unwrap();
+            assert!(choice.for_confirmation(&marker, sid).is_err());
+            fs::write(&marker, contents).unwrap();
+            let mut held = choice.for_confirmation(&marker, sid).unwrap().unwrap();
+            assert!(held.write_all(b"changed").is_err());
+            #[cfg(windows)]
+            assert!(fs::remove_file(&marker).is_err());
+            drop(held);
+            assert!(fs::read(&marker).unwrap() == contents.as_bytes());
         }
     }
 
