@@ -41,8 +41,8 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    BlockedLog, DLL_SHA256, Matcher, Nat, Origin, Processes, SYS_SHA256, TCP, Verdict,
-    blocked_reason, handle,
+    BlockedLog, DLL_SHA256, FRAGMENT_DROPPED, Matcher, Nat, Origin, Processes, QUIC_BLOCKED,
+    SYS_SHA256, TCP, Verdict, blocked_reason, handle,
     link::{INBOUND_QUEUE, Inbound, Link},
     owners::{Snapshot, Tables, UDP_TABLE_HEADER, UDP4_ROW_SIZE, UDP6_ROW_SIZE, UdpOwners},
     reset, tcp_table_owner,
@@ -52,6 +52,7 @@ use crate::{
     apps::{DivertReport, DivertRule, DivertStats},
     background::Client,
     config::Store,
+    journal::Level,
     proxy::{Counters, Destination},
 };
 use krot_udp_proto::metrics::DropReason;
@@ -343,16 +344,16 @@ struct Shared {
     link: Arc<Link>,
     generation: AtomicU64,
     counters: Mutex<HashMap<String, Arc<Counters>>>,
-    logs: Mutex<Vec<(String, String)>>,
+    logs: Mutex<Vec<(String, String, Level)>>,
     ipv6: Mutex<super::Ipv6Health>,
 }
 
 impl Shared {
-    fn log(&self, rule: &str, text: String) {
+    fn log(&self, rule: &str, (level, text): (Level, impl std::fmt::Display)) {
         let mut logs = self.logs.lock().unwrap();
         if logs.len() < MAX_PENDING_LOGS {
             let time = chrono::Local::now().format("%H:%M:%S");
-            logs.push((rule.to_owned(), format!("{time} {text}")));
+            logs.push((rule.to_owned(), format!("{time} {text}"), level));
         }
     }
     fn counters(&self, rule: &str) -> Arc<Counters> {
@@ -531,7 +532,7 @@ fn packets(api: Api, device: Arc<Device>, relay_port: u16, shared: Arc<Shared>, 
                         shared.link.close(old);
                     }
                     if flow.opened {
-                        shared.log(&rule, format!("UDP {remote} через туннель"));
+                        shared.log(&rule, (Level::Info, format!("UDP {remote} через туннель")));
                     }
                     shared
                         .link
@@ -544,23 +545,20 @@ fn packets(api: Api, device: Arc<Device>, relay_port: u16, shared: Arc<Shared>, 
                     let rules = shared.rules.lock().unwrap();
                     let reason = blocked_reason(rules.iter().find(|r| r.id == rule), linked);
                     drop(rules);
-                    shared.log(&rule, reason.into());
+                    shared.log(&rule, reason);
                 }
                 continue;
             }
             Verdict::Quic { rule } => {
                 shared.link.dropped(&rule, DropReason::Quic);
                 if quic_logged.insert(rule.clone()) {
-                    shared.log(
-                        &rule,
-                        "QUIC (UDP 443) заблокирован: браузер перейдёт на TCP".into(),
-                    );
+                    shared.log(&rule, QUIC_BLOCKED);
                 }
                 continue;
             }
             Verdict::Fragment { rule } => {
                 shared.link.dropped(&rule, DropReason::Size);
-                shared.log(&rule, "Фрагментированная UDP-датаграмма отброшена".into());
+                shared.log(&rule, FRAGMENT_DROPPED);
                 continue;
             }
             Verdict::Refuse { .. } => {
@@ -659,9 +657,12 @@ async fn answers(
                 let error = unsafe { GetLastError() };
                 shared.log(
                     &rule,
-                    format!(
-                        "Ответ UDP {} байт не доставлен приложению (код {error})",
-                        data.len()
+                    (
+                        Level::Warn,
+                        format!(
+                            "Ответ UDP {} байт не доставлен приложению (код {error})",
+                            data.len()
+                        ),
                     ),
                 );
             }
@@ -819,7 +820,10 @@ async fn accept(listener: tokio::net::TcpListener, shared: Arc<Shared>) {
                 Some(DivertRule {
                     proxy: Some(proxy), ..
                 }) => {
-                    shared.log(&flow.rule, format!("{destination} через туннель"));
+                    shared.log(
+                        &flow.rule,
+                        (Level::Info, format!("{destination} через туннель")),
+                    );
                     let target = Destination::Address(destination);
                     let opened = || {
                         if destination.is_ipv6() {
@@ -833,7 +837,10 @@ async fn accept(listener: tokio::net::TcpListener, shared: Arc<Shared>) {
                     {
                         shared.log(
                             &flow.rule,
-                            format!("{destination}: туннель не открыл соединение"),
+                            (
+                                Level::Warn,
+                                format!("{destination}: туннель не открыл соединение"),
+                            ),
                         );
                         // Only the server's own refusal counts: an OS error means the local
                         // SOCKS port itself is gone, as while the tunnel reconnects.
@@ -852,13 +859,19 @@ async fn accept(listener: tokio::net::TcpListener, shared: Arc<Shared>) {
                 Some(DivertRule { direct: true, .. }) => {
                     shared.log(
                         &flow.rule,
-                        format!("{destination} напрямую: туннель не работает"),
+                        (
+                            Level::Warn,
+                            format!("{destination} напрямую: туннель не работает"),
+                        ),
                     );
                     let _ = crate::proxy::direct(stream, destination, &counters).await;
                 }
                 _ => shared.log(
                     &flow.rule,
-                    format!("{destination} отклонено: туннель не работает"),
+                    (
+                        Level::Warn,
+                        format!("{destination} отклонено: туннель не работает"),
+                    ),
                 ),
             }
         });
@@ -887,10 +900,13 @@ fn refuse_ipv6(shared: &Shared, proxy: SocketAddr, rule: &str) {
     }
     shared.log(
         rule,
-        format!(
-            "Сервер туннеля не открывает IPv6-соединения: {} мин новые IPv6-соединения \
+        (
+            Level::Warn,
+            format!(
+                "Сервер туннеля не открывает IPv6-соединения: {} мин новые IPv6-соединения \
              отклоняются сразу, приложения переходят на IPv4",
-            super::IPV6_REFUSAL.as_secs() / 60
+                super::IPV6_REFUSAL.as_secs() / 60
+            ),
         ),
     );
 }
@@ -957,7 +973,9 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
         return Err(error);
     }
     let mut failures = 0;
-    let mut pending: Vec<(String, String)> = Vec::new();
+    let mut pending = Vec::new();
+    // Older processes reject unknown fields. No rule is active before the first reply.
+    let mut send_levels = false;
     // A stopped КРОТ is noticed within seconds, so an update never waits long for the helper.
     while failures < 3 {
         pending.append(&mut shared.logs.lock().unwrap());
@@ -983,14 +1001,14 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
                 )
             })
             .collect();
-        let report = DivertReport {
+        let mut report = DivertReport {
             version: env!("CARGO_PKG_VERSION").into(),
             stats,
-            logs: pending.clone(),
-            error: String::new(),
             udp: shared.link.stats(),
             events: events.clone(),
+            ..Default::default()
         };
+        report.set_logs(&pending, send_levels);
         let reply = client.request("divert_sync", json!(report)).await.ok();
         // Another version of КРОТ took over: its own helper has to be started instead.
         if reply
@@ -1000,10 +1018,13 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
             break;
         }
         let rules = reply
+            .as_ref()
             .and_then(|reply| reply.get("rules").cloned())
             .and_then(|rules| serde_json::from_value::<Vec<DivertRule>>(rules).ok());
         match rules {
             Some(rules) => {
+                send_levels =
+                    reply.is_some_and(|reply| reply["log_levels"].as_bool() == Some(true));
                 failures = 0;
                 pending.clear();
                 events.clear();

@@ -227,7 +227,7 @@ impl<'a> Forwarding<'a> {
                     counters = start_watchers(attempt, self.link, &connection);
                     self.report_health(Health::Healthy).await;
                     let previous_rtt = before.rtt.map_or_else(|| "—".into(), |rtt| rtt.as_micros().to_string());
-                    self.manager.log(&tunnel.id, Level::Info, &format!(
+                    self.manager.log(&tunnel.id, Level::Success, &format!(
                         "SSH-сессия заменена: {}. До: RTT {previous_rtt} мкс, потери {}/{}, приём {} бит/с, передача {} бит/с. После: RTT {} мкс.",
                         reason.detail(), before.recent_losses, before.recent_pings,
                         before.rx_bps, before.tx_bps, rtt.as_micros()

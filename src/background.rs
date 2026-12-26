@@ -30,6 +30,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::{
     apps::{AppRule, AppRuntime, Apps, DivertReport, DivertStats, Interceptor},
     config::{Config, Store, Tunnel, atomic_json},
+    journal::Level,
     ssh::{Manager, PendingPrompt, Runtime},
 };
 
@@ -128,7 +129,7 @@ struct Divert {
     seen: Option<Instant>,
     stats: HashMap<String, DivertStats>,
     udp: HashMap<String, crate::divert::link::HelperUdpStats>,
-    logs: HashMap<String, Vec<String>>,
+    logs: HashMap<String, Vec<(String, Option<Level>)>>,
     error: String,
     /// Whether the journal last recorded the helper as attached.
     journaled: bool,
@@ -692,6 +693,14 @@ impl Service {
                             .filter(|_| attached)
                             .cloned()
                             .unwrap_or_default();
+                        let (logs, log_levels) = owned
+                            .divert
+                            .logs
+                            .get(&rule.id)
+                            .into_iter()
+                            .flatten()
+                            .cloned()
+                            .unzip();
                         (
                             rule.id.clone(),
                             AppRuntime {
@@ -700,7 +709,8 @@ impl Service {
                                 total: stats.total,
                                 sent: stats.sent,
                                 received: stats.received,
-                                logs: owned.divert.logs.get(&rule.id).cloned().unwrap_or_default(),
+                                logs,
+                                log_levels,
                             },
                         )
                     })
@@ -939,6 +949,10 @@ impl Service {
                 let report: DivertReport =
                     serde_json::from_value(payload).context("Некорректный отчёт перехвата.")?;
                 ensure!(
+                    report.log_levels.is_empty() || report.log_levels.len() == report.logs.len(),
+                    "Число уровней не совпадает с числом записей журнала."
+                );
+                ensure!(
                     report.error.chars().count() <= 400
                         && report.logs.len() <= 1000
                         && report.events.len() <= crate::journal::MAX_PANICS,
@@ -966,10 +980,13 @@ impl Service {
                 }
                 divert.stats = report.stats;
                 divert.udp = report.udp;
-                for (rule, line) in report.logs {
+                for (index, (rule, line)) in report.logs.into_iter().enumerate() {
                     if owned.apps.rules.iter().any(|saved| saved.id == rule) {
                         let lines = owned.divert.logs.entry(rule).or_default();
-                        lines.push(line.chars().take(200).collect());
+                        lines.push((
+                            line.chars().take(200).collect(),
+                            report.log_levels.get(index).copied(),
+                        ));
                         if lines.len() > MAX_APP_LOGS {
                             lines.drain(..lines.len() - MAX_APP_LOGS);
                         }
@@ -997,7 +1014,7 @@ impl Service {
                     &udp_up,
                     &owned.udp,
                 );
-                Ok(json!({"rules": rules}))
+                Ok(json!({"rules": rules, "log_levels": true}))
             }
             "app_start" | "app_stop" => {
                 let id = payload
@@ -1748,6 +1765,7 @@ mod startup_tests {
             "events": ["Паника: panicked at src/x.rs:1:1: boom"],
         });
         let reply = service.execute("divert_sync", report).await.unwrap();
+        assert_eq!(reply["log_levels"], true);
         // The tunnel is not running, so the application is cut off rather than proxied.
         assert_eq!(
             reply["rules"],
@@ -1761,6 +1779,33 @@ mod startup_tests {
         assert_eq!(runtime.state, "blocked");
         assert_eq!((runtime.connections, runtime.total), (2, 9));
         assert_eq!(runtime.logs, ["10:00:00 10.0.0.1:443 через туннель"]);
+        assert_eq!(runtime.log_levels, [None]);
+
+        // A helper with levels can take over without losing old lines or shifting levels
+        // when a rule is removed between reports.
+        let report = json!({
+            "version": version,
+            "logs": [["rule", "работает"], ["gone", "x"], ["rule", "не выполнено"]],
+            "log_levels": ["info", "success", "warn"],
+        });
+        service.execute("divert_sync", report).await.unwrap();
+        let state = snapshot(&service).await;
+        let runtime = &state.app_runtimes["rule"];
+        assert_eq!(
+            runtime.logs,
+            [
+                "10:00:00 10.0.0.1:443 через туннель",
+                "работает",
+                "не выполнено"
+            ]
+        );
+        assert_eq!(
+            runtime.log_levels,
+            [None, Some(Level::Info), Some(Level::Warn)]
+        );
+        let invalid =
+            json!({"version": version, "logs": [["rule", "x"]], "log_levels": ["warn", "info"]});
+        assert!(service.execute("divert_sync", invalid).await.is_err());
         // The report recorded the attach; the journal records the next change only.
         assert!(service.owned.lock().await.divert.journaled);
         assert!(!service.owned.lock().await.divert.journal_presence());

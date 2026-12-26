@@ -24,9 +24,12 @@ use crate::link::JournalSample;
 pub const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_LINE_CHARS: usize = 2000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Level {
     Info,
+    /// Highlighted in the window, still INFO in the diagnostic file.
+    Success,
     Warn,
     Error,
 }
@@ -34,7 +37,7 @@ pub enum Level {
 impl Level {
     fn tag(self) -> &'static str {
         match self {
-            Level::Info => "INFO ",
+            Level::Info | Level::Success => "INFO ",
             Level::Warn => "WARN ",
             Level::Error => "ERROR",
         }
@@ -337,7 +340,7 @@ mod tests {
         let path = directory.path().join("config.json.log");
         Journal::new(path.clone()).write(&time(), Level::Warn, "первый\nзапуск\x1b[31m");
         // A new process appends instead of replacing the previous events.
-        Journal::new(path.clone()).write(&time(), Level::Info, "второй");
+        Journal::new(path.clone()).write(&time(), Level::Success, "второй");
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(
             text,

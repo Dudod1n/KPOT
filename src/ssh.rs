@@ -93,6 +93,9 @@ pub struct Runtime {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     pub logs: VecDeque<String>,
+    /// Same order as `logs`, absent in snapshots from older background processes.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub log_levels: VecDeque<Level>,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -103,7 +106,16 @@ impl Default for Runtime {
             started_at: None,
             port: None,
             logs: VecDeque::new(),
+            log_levels: VecDeque::new(),
         }
+    }
+}
+impl Runtime {
+    pub(crate) fn log_entries(&self) -> impl Iterator<Item = (&str, Option<Level>)> {
+        self.logs
+            .iter()
+            .enumerate()
+            .map(|(index, line)| (line.as_str(), self.log_levels.get(index).copied()))
     }
 }
 /// State of a tunnel's UDP through the server relay.
@@ -277,7 +289,7 @@ impl Manager {
             == Some(true);
         attempt.cleanup().await;
         let (level, message) = if removed {
-            (Level::Info, "UDP: помощник удалён с сервера.")
+            (Level::Success, "UDP: помощник удалён с сервера.")
         } else {
             (
                 Level::Warn,
@@ -355,19 +367,17 @@ impl Manager {
         runtime.state = status.into();
         runtime.message = message.into();
         let line = match status {
-            "running" => Some("UDP: помощник на сервере работает, уровень 1.".to_owned()),
-            "unavailable" => Some(format!("UDP недоступен: {message}")),
-            "off" => Some("UDP выключен.".to_owned()),
+            "running" => Some((
+                Level::Success,
+                "UDP: помощник на сервере работает, уровень 1.".to_owned(),
+            )),
+            "unavailable" => Some((Level::Warn, format!("UDP недоступен: {message}"))),
+            "off" => Some((Level::Info, "UDP выключен.".to_owned())),
             _ => None,
         };
-        if let Some(line) = line
+        if let Some((level, line)) = line
             && let Some(tunnel) = state.runtimes.get_mut(id)
         {
-            let level = if status == "unavailable" {
-                Level::Warn
-            } else {
-                Level::Info
-            };
             push_log(id, tunnel, level, &line);
         }
     }
@@ -832,7 +842,7 @@ impl Manager {
                     push_log(
                         &tunnel.id,
                         runtime,
-                        Level::Info,
+                        Level::Success,
                         "UDP: помощник загружен на сервер.",
                     );
                 }
@@ -1111,6 +1121,7 @@ fn update(id: &str, runtime: &mut Runtime, state: &str, message: &str) {
     let level = match state {
         "error" => Level::Error,
         "reconnecting" => Level::Warn,
+        "running" => Level::Success,
         _ => Level::Info,
     };
     push_log(id, runtime, level, message);
@@ -1121,8 +1132,10 @@ fn push_log(id: &str, runtime: &mut Runtime, level: Level, message: &str) {
     runtime
         .logs
         .push_back(log_line(&chrono::Local::now(), message));
+    runtime.log_levels.push_back(level);
     while runtime.logs.len() > 300 {
         runtime.logs.pop_front();
+        runtime.log_levels.pop_front();
     }
 }
 fn log_line<Zone: chrono::TimeZone>(time: &chrono::DateTime<Zone>, message: &str) -> String
@@ -2118,13 +2131,49 @@ mod tests {
             ("running", "Туннель работает")
         );
         assert_eq!(runtime.logs.len(), 2);
+        assert_eq!(runtime.log_levels, [Level::Success, Level::Warn]);
+    }
+
+    #[tokio::test]
+    async fn tunnel_snapshot_keeps_text_and_levels_independent() {
+        let manager = Manager::new(PathBuf::new());
+        manager
+            .state("t", "connecting", "Ошибка.example", None)
+            .await;
+        manager.running("t", 1080).await;
+        manager.udp_state("t", "running", "").await;
+        manager.udp_state("t", "unavailable", "работает").await;
+        manager.udp_state("t", "off", "").await;
+        manager
+            .state("t", "error", "Действие не выполнено", None)
+            .await;
+        let (runtimes, _) = manager.snapshot().await;
+        let mut wire = serde_json::to_value(&runtimes["t"]).unwrap();
+        assert!(
+            wire["logs"][0]
+                .as_str()
+                .unwrap()
+                .ends_with("Ошибка.example")
+        );
+        assert_eq!(
+            wire["log_levels"],
+            serde_json::json!(["info", "success", "success", "warn", "info", "error"])
+        );
+        wire.as_object_mut().unwrap().remove("log_levels");
+        let old: Runtime = serde_json::from_value(wire).unwrap();
+        assert_eq!(old.logs, runtimes["t"].logs);
+        assert!(old.log_levels.is_empty());
     }
     #[test]
     fn runtime_log_is_bounded() {
         let mut runtime = Runtime::default();
-        for _ in 0..350 {
+        for _ in 0..50 {
+            update("t", &mut runtime, "error", "test");
+        }
+        for _ in 0..300 {
             update("t", &mut runtime, "connecting", "test");
         }
         assert_eq!(runtime.logs.len(), 300);
+        assert_eq!(runtime.log_levels, [Level::Info; 300]);
     }
 }

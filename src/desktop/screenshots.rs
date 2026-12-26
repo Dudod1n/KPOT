@@ -15,7 +15,7 @@ use crate::{
         transport::{RelayMetrics, TransportMetrics},
     },
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 fn endpoint(user: &str, host: &str, port: u16, auth: &str) -> Endpoint {
     Endpoint {
@@ -59,13 +59,15 @@ fn tunnel(
     }
 }
 
-fn runtime(state: &str, logs: &[&str]) -> Runtime {
+fn runtime(state: &str, entries: &[(Level, &str)]) -> Runtime {
+    let (log_levels, logs) = entries
+        .iter()
+        .map(|&(level, line)| (level, line.to_owned()))
+        .unzip();
     Runtime {
         state: state.into(),
-        logs: logs
-            .iter()
-            .map(|line| (*line).to_owned())
-            .collect::<VecDeque<_>>(),
+        logs,
+        log_levels,
         ..Default::default()
     }
 }
@@ -130,15 +132,27 @@ fn demo(extra_tunnels: usize, extra_rules: usize) -> Snapshot {
             runtime(
                 "running",
                 &[
-                    "09:14:02  Подключение к bastion.example.org:22",
-                    "09:14:02  Ключ узла совпадает с сохранённым",
-                    "09:14:03  Вход выполнен: deploy, SSH-agent",
-                    "09:14:03  Слушаем 127.0.0.1:5432 → db.internal:5432",
-                    "11:52:40  Соединение с сервером потеряно",
-                    "11:52:41  Восстановление: попытка 1",
-                    "11:52:47  Вход выполнен: deploy, SSH-agent",
-                    "11:52:47  Слушаем 127.0.0.1:5432 → db.internal:5432",
-                    "13:05:18  Ошибка приёма соединения на локальном порту; повторяем.",
+                    (
+                        Level::Info,
+                        "09:14:02  Подключение к bastion.example.org:22",
+                    ),
+                    (Level::Info, "09:14:02  Ключ узла совпадает с сохранённым"),
+                    (Level::Success, "09:14:03  Вход выполнен: deploy, SSH-agent"),
+                    (
+                        Level::Success,
+                        "09:14:03  Слушаем 127.0.0.1:5432 → db.internal:5432",
+                    ),
+                    (Level::Warn, "11:52:40  Соединение с сервером потеряно"),
+                    (Level::Info, "11:52:41  Восстановление: попытка 1"),
+                    (Level::Success, "11:52:47  Вход выполнен: deploy, SSH-agent"),
+                    (
+                        Level::Success,
+                        "11:52:47  Слушаем 127.0.0.1:5432 → db.internal:5432",
+                    ),
+                    (
+                        Level::Warn,
+                        "13:05:18  Ошибка приёма соединения на локальном порту; повторяем.",
+                    ),
                 ],
             ),
         ),
@@ -216,6 +230,7 @@ fn demo(extra_tunnels: usize, extra_rules: usize) -> Snapshot {
         sent: connections * 700_000,
         received: connections * 6_100_000,
         logs: vec!["10:02:11  Правило включено".into()],
+        log_levels: vec![Some(Level::Info)],
     };
     let mut app_runtimes = HashMap::from([
         ("tg".to_owned(), app_runtime("running", 3)),
