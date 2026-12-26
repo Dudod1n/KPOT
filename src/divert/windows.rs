@@ -1090,7 +1090,7 @@ pub(super) fn launch(config: &Path, prompt: super::Prompt) -> Result<()> {
     if crate::service::installed() {
         return crate::service::request(config);
     }
-    use crate::tasks::{self, Kind};
+    use crate::tasks;
     let program = tasks::program()?;
     let path = config;
     let config = config
@@ -1098,12 +1098,20 @@ pub(super) fn launch(config: &Path, prompt: super::Prompt) -> Result<()> {
         .filter(|path| !path.contains('"'))
         .context("Путь к конфигурации нельзя передать помощнику.")?;
     // The SID is needed only to remember the rights: without it consent still works.
-    let sid = tasks::remembering_sid(path);
+    let remembered = tasks::remembered_divert(path);
+    let elevated = tasks::elevated();
+    if !elevated
+        && prompt != super::Prompt::Always
+        && remembered.as_ref().is_some_and(|task| task.run().is_ok())
+    {
+        return Ok(());
+    }
+    let sid = remembered.map(|task| task.sid);
     let mut arguments = vec!["--config", config, "divert"];
     if let Some(sid) = &sid {
         arguments.extend(["--remember", sid.as_str()]);
     }
-    if tasks::elevated() {
+    if elevated {
         use std::os::windows::process::CommandExt;
         std::process::Command::new(&program)
             .args(&arguments)
@@ -1113,9 +1121,6 @@ pub(super) fn launch(config: &Path, prompt: super::Prompt) -> Result<()> {
             .stderr(std::process::Stdio::null())
             .spawn()
             .context("Не удалось запустить помощник перехвата.")?;
-        return Ok(());
-    }
-    if sid.is_some() && prompt != super::Prompt::Always && tasks::run(path, Kind::Divert).is_ok() {
         return Ok(());
     }
     ensure!(

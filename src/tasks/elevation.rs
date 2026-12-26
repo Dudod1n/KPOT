@@ -2,15 +2,22 @@
 //! not the rights: only the scheduler can confirm the task and its principal.
 use anyhow::{Context, Result, ensure};
 #[cfg(windows)]
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::{
+    fs::{MetadataExt, OpenOptionsExt},
+    io::AsRawHandle,
+};
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{ErrorKind, Read, Seek, Write},
     path::Path,
 };
 #[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+use windows_sys::Win32::{
+    Foundation::GENERIC_READ,
+    Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+        FileDispositionInfo, SetFileInformationByHandle,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,27 +66,75 @@ impl Choice {
         Ok(())
     }
 
-    pub(super) fn confirm(self, path: &Path, sid: &str) -> Result<()> {
-        if self == Self::Pending {
-            let mut options = File::options();
-            #[cfg(windows)]
-            options
-                .share_mode(0)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-            let mut file = options.read(true).write(true).open(path)?;
-            // Check the handle we will write through, even if the path changed after inspection.
-            #[cfg(windows)]
-            ensure!(
-                file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-                "Отметка запоминания прав не должна быть ссылкой."
-            );
-            ensure!(
-                Self::parse(&file, sid)? == self,
-                "Отметка запоминания прав изменилась."
-            );
-            file.rewind()?;
-            write!(file, "registered {sid}")?;
+    /// Reserve the operation before changing the scheduler. Re-read from the same
+    /// handle that will be used to update or delete the marker.
+    fn reserve(self, path: &Path, sid: &str, options: &mut OpenOptions) -> Result<File> {
+        #[cfg(windows)]
+        options
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = options.open(path)?;
+        #[cfg(windows)]
+        ensure!(
+            file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "Отметка запоминания прав не должна быть ссылкой."
+        );
+        ensure!(
+            Self::parse(&file, sid)? == self,
+            "Отметка запоминания прав изменилась."
+        );
+        Ok(file)
+    }
+
+    pub(super) fn for_confirmation(self, path: &Path, sid: &str) -> Result<Option<File>> {
+        if self != Self::Pending {
+            return Ok(None);
         }
+        self.reserve(path, sid, File::options().read(true).write(true))
+            .map(Some)
+            .context("Не удалось открыть отметку запоминания прав для записи.")
+    }
+
+    pub(super) fn confirm(file: &mut File, sid: &str) -> Result<()> {
+        file.rewind()?;
+        write!(file, "registered {sid}")?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn for_removal(self, path: &Path, sid: &str) -> Result<Option<File>> {
+        if self == Self::Missing {
+            return Ok(None);
+        }
+        let file = self
+            .reserve(
+                path,
+                sid,
+                File::options().access_mode(GENERIC_READ | DELETE),
+            )
+            .context("Не удалось открыть отметку запоминания прав для удаления.")?;
+        ensure!(
+            !file.metadata()?.permissions().readonly(),
+            "Отметка запоминания прав доступна только для чтения."
+        );
+        Ok(Some(file))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn remove(file: File) -> Result<()> {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: the live handle was opened with DELETE. The structure matches
+        // FileDispositionInfo and stays valid until the call returns.
+        let deleted = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const disposition).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        ensure!(deleted != 0, std::io::Error::last_os_error());
         Ok(())
     }
 
@@ -139,8 +194,18 @@ mod tests {
         assert!(Choice::read(&marker, "S-1-5-21-2").is_err());
         assert!(Choice::create(&marker, "S-1-5-21-2", true).is_err());
         assert_eq!(read().unwrap(), Choice::Pending);
-        assert!(Choice::Pending.confirm(&marker, "S-1-5-21-2").is_err());
-        read().unwrap().confirm(&marker, sid).unwrap();
+        assert!(
+            Choice::Pending
+                .for_confirmation(&marker, "S-1-5-21-2")
+                .is_err()
+        );
+        let mut file = read()
+            .unwrap()
+            .for_confirmation(&marker, sid)
+            .unwrap()
+            .unwrap();
+        Choice::confirm(&mut file, sid).unwrap();
+        drop(file);
         assert_eq!(read().unwrap(), Choice::Registered);
         assert!(read().unwrap().check(false).is_err());
         read().unwrap().check(true).unwrap();
@@ -148,7 +213,13 @@ mod tests {
         assert_eq!(read().unwrap(), Choice::Legacy);
         assert!(read().unwrap().check(false).is_err());
         read().unwrap().check(true).unwrap();
-        read().unwrap().confirm(&marker, sid).unwrap();
+        assert!(
+            read()
+                .unwrap()
+                .for_confirmation(&marker, sid)
+                .unwrap()
+                .is_none()
+        );
         assert!(fs::read(&marker).unwrap().is_empty());
         for invalid in [b"broken".as_slice(), b"broken S-1-5-21-1", b"\xff"] {
             fs::write(&marker, invalid).unwrap();
@@ -170,7 +241,7 @@ mod tests {
         let pending = Choice::read(&marker, sid).unwrap();
         fs::rename(&marker, &target).unwrap();
         std::os::windows::fs::symlink_file(&target, &marker).unwrap();
-        assert!(pending.confirm(&marker, sid).is_err());
+        assert!(pending.for_confirmation(&marker, sid).is_err());
         assert_eq!(Choice::read(&target, sid).unwrap(), Choice::Pending);
     }
 
@@ -188,7 +259,8 @@ mod tests {
         assert!(principal(&xml("")).is_err());
         assert!(principal(&xml(&user.repeat(2))).is_err());
         assert!(principal(&xml("<Principal><GroupId>group</GroupId></Principal>")).is_err());
-        let task = crate::tasks::task_xml(crate::tasks::Kind::Divert, "S-1-5-21-1", "krot", "");
+        let task =
+            crate::tasks::task_xml(crate::tasks::Kind::Divert, "S-1-5-21-1", "krot", "", true);
         assert_eq!(principal(&task).unwrap(), "S-1-5-21-1");
     }
 }

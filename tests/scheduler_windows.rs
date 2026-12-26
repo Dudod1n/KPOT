@@ -1113,6 +1113,70 @@ fn confirm_as_admin(program: &Path, config: &Path, sid: &str) {
 }
 
 #[test]
+fn elevation_retries_after_a_reader_denied_writing_or_deleting_the_marker() {
+    use std::{fs, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    if !ci() {
+        return;
+    }
+    assert!(tasks::elevated());
+    let temp = tempfile::tempdir().unwrap();
+    let config = store(temp.path().join("config.json"));
+    let marker = Store::new(&config).unwrap().sidecar(".elevation-on");
+    let _cleanup = Cleanup(vec![name(&config)]);
+    let divert = prefix(&config, "divert");
+    let elevation = |action| cli(&config, &["elevation", action]);
+    let locked = || {
+        fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&marker)
+            .unwrap()
+    };
+
+    let sid = tasks::user_sid().unwrap();
+    let pending = format!("pending {sid}");
+    fs::write(&marker, &pending).unwrap();
+    let reader = locked();
+    assert!(!elevation("enable").0);
+    assert!(listed(&divert).is_empty());
+    assert!(fs::read(&marker).unwrap() == pending.as_bytes());
+    drop(reader);
+    let (ok, printed) = elevation("enable");
+    assert!(ok && printed.contains("включён"));
+    let names = listed(&divert);
+    assert_eq!(names.len(), 1);
+    let definition = || {
+        let output = schtasks(&["/query", "/tn", &names[0], "/xml"]);
+        assert!(output.status.success() && !output.stdout.is_empty());
+        output.stdout
+    };
+    let original = definition();
+    let choice = fs::read(&marker).unwrap();
+    assert!(choice == format!("registered {sid}").as_bytes());
+    let rejected = || {
+        assert!(!elevation("disable").0);
+        assert!(fs::read(&marker).unwrap() == choice);
+        assert_eq!(listed(&divert), names);
+        assert!(definition() == original);
+    };
+    let reader = locked();
+    rejected();
+    drop(reader);
+    let permissions = fs::metadata(&marker).unwrap().permissions();
+    let mut readonly = permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&marker, readonly).unwrap();
+    rejected();
+    fs::set_permissions(&marker, permissions).unwrap();
+
+    let (ok, printed) = elevation("disable");
+    assert!(ok && printed.contains("выключен"));
+    assert!(listed(&divert).is_empty());
+    assert!(!marker.try_exists().unwrap());
+}
+
+#[test]
 fn elevation_requires_a_readable_choice_and_a_confirmed_task_after_consent() {
     use std::{fs, os::windows::fs::OpenOptionsExt};
     if !ci() {
@@ -1149,6 +1213,23 @@ fn elevation_requires_a_readable_choice_and_a_confirmed_task_after_consent() {
     let choice = fs::read(&marker).unwrap();
     let (ok, printed) = elevation("status");
     assert!(ok && printed.contains("включён"));
+
+    let moved = temp.path().join("krot-cli.exe");
+    fs::copy(env!("CARGO_BIN_EXE_krot-cli"), &moved).unwrap();
+    let (ok, printed) = krot(&moved, &config, &["elevation", "status"], &[]);
+    assert!(ok && printed.contains("следующем подтверждении") && !printed.contains("disable"));
+    assert!(
+        schtasks(&["/change", "/tn", &names[0], "/disable"])
+            .status
+            .success()
+    );
+    let (ok, printed) = elevation("status");
+    assert!(ok && printed.contains("следующем подтверждении") && !printed.contains("disable"));
+    assert!(
+        schtasks(&["/change", "/tn", &names[0], "/enable"])
+            .status
+            .success()
+    );
 
     for action in ["status", "disable", "enable"] {
         reject(without_scheduler(&config, &["elevation", action]));

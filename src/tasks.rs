@@ -114,7 +114,7 @@ fn escape(text: &str) -> String {
 
 /// Task Scheduler 1.2 definition: no battery or time limits, normal priority, one instance.
 #[cfg(any(windows, test))]
-fn task_xml(kind: Kind, user: &str, command: &str, arguments: &str) -> String {
+fn task_xml(kind: Kind, user: &str, command: &str, arguments: &str, enabled: bool) -> String {
     let user = escape(user);
     let (triggers, level, description) = match kind {
         Kind::Logon => (
@@ -145,7 +145,7 @@ fn task_xml(kind: Kind, user: &str, command: &str, arguments: &str) -> String {
 <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\
 <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>\
 <AllowStartOnDemand>true</AllowStartOnDemand>\
-<Enabled>true</Enabled>\
+<Enabled>{enabled}</Enabled>\
 <Hidden>false</Hidden>\
 <RunOnlyIfIdle>false</RunOnlyIfIdle>\
 <WakeToRun>false</WakeToRun>\
@@ -193,10 +193,11 @@ fn listed_names(output: &str) -> Vec<String> {
 }
 
 #[cfg(windows)]
+pub(crate) use system::remembered_divert;
+#[cfg(windows)]
 pub use system::{
     copies, elevated, elevation_status, register, register_after_consent, registered, remembering,
-    remembering_sid, remove_program_tasks, run, runas, unregister, unregister_others,
-    unregister_own, user_sid,
+    remove_program_tasks, run, runas, unregister, unregister_others, unregister_own, user_sid,
 };
 
 /// Administrator rights exist only on Windows.
@@ -455,12 +456,12 @@ mod system {
             .collect())
     }
 
-    struct Divert {
-        sid: String,
+    pub(crate) struct Divert {
+        pub(crate) sid: String,
         marker: PathBuf,
         choice: Choice,
         tasks: Vec<String>,
-        enabled: bool,
+        active: Option<String>,
     }
 
     impl Divert {
@@ -496,17 +497,29 @@ mod system {
                 marker,
                 choice,
                 tasks,
-                enabled,
+                active: enabled.then_some(name),
             })
         }
 
+        pub(crate) fn run(&self) -> Result<()> {
+            ensure!(
+                matches!(self.choice, Choice::Registered | Choice::Legacy),
+                "Запоминание прав не подтверждено."
+            );
+            start(
+                self.active
+                    .as_deref()
+                    .context("Нет активного задания перехвата.")?,
+            )
+        }
+
         fn status(&self) -> &'static str {
-            if self.enabled && self.choice != Choice::Missing {
+            if self.active.is_some() && matches!(self.choice, Choice::Registered | Choice::Legacy) {
                 "включён."
+            } else if self.choice != Choice::Missing {
+                "права запомнятся при следующем подтверждении запроса Windows («Предоставить права…»)."
             } else if !self.tasks.is_empty() {
                 "выключен. Задание планировщика с правами администратора осталось. Удалите его: krot-cli elevation disable."
-            } else if self.choice == Choice::Pending {
-                "права запомнятся при следующем подтверждении запроса Windows («Предоставить права…»)."
             } else {
                 "выключен."
             }
@@ -527,19 +540,21 @@ mod system {
                 Ok(Divert::inspect(config)?.status())
             }
             "disable" => {
+                let marker = state.choice.for_removal(&state.marker, &state.sid)?;
                 remove(state.tasks, None, true)?;
                 let (prefix, _) = names(config, Kind::Divert)?;
                 ensure!(
                     listed(&prefix)?.is_empty(),
                     "Задание перехвата Windows осталось."
                 );
-                ensure!(
-                    Choice::read(&state.marker, &state.sid)? == state.choice,
-                    "Отметка запоминания прав изменилась."
-                );
-                if state.choice != Choice::Missing {
-                    std::fs::remove_file(state.marker)
+                if let Some(marker) = marker {
+                    Choice::remove(marker)
                         .context("Не удалось удалить отметку запоминания прав.")?;
+                } else {
+                    ensure!(
+                        Choice::read(&state.marker, &state.sid)? == Choice::Missing,
+                        "Отметка запоминания прав изменилась."
+                    );
                 }
                 Ok("выключен.")
             }
@@ -547,7 +562,7 @@ mod system {
         }
     }
 
-    pub fn remembering_sid(config: &Path) -> Option<String> {
+    pub(crate) fn remembered_divert(config: &Path) -> Option<Divert> {
         // Do not start schtasks on each background retry when there is no choice.
         if !crate::config::Store::new(config)
             .ok()?
@@ -557,11 +572,11 @@ mod system {
             return None;
         }
         let state = Divert::inspect(config).ok()?;
-        (state.choice != Choice::Missing).then_some(state.sid)
+        (state.choice != Choice::Missing).then_some(state)
     }
 
     pub fn remembering(config: &Path) -> bool {
-        remembering_sid(config).is_some()
+        remembered_divert(config).is_some()
     }
 
     fn task_names(config: &Path, kind: Kind) -> Result<Vec<String>> {
@@ -578,7 +593,7 @@ mod system {
             return Ok(if any_copy {
                 !state.tasks.is_empty()
             } else {
-                state.enabled
+                state.active.is_some()
             });
         }
         let (prefix, name) = names(config, kind)?;
@@ -656,7 +671,13 @@ mod system {
                 .into(),
             kind.command().into(),
         ]);
-        let xml = task_xml(kind, &user_sid()?, command, &arguments);
+        // Reserve the pending marker before /create. Even a failed write or sync
+        // must not leave the task available without a confirmed choice.
+        let pending = match &state {
+            Some(state) => state.choice.for_confirmation(&state.marker, &state.sid)?,
+            None => None,
+        };
+        let xml = task_xml(kind, &user_sid()?, command, &arguments, pending.is_none());
         // `schtasks` reads the definition by its path later. An elevated process keeps it in the
         // system temporary directory, where users create files but cannot change or rename
         // those of others: the user's own one would let any program of theirs swap it.
@@ -697,7 +718,16 @@ mod system {
         }
         // The task exists by now: failing to clear the tasks of other copies is no failure.
         if let Some(state) = state {
-            state.choice.confirm(&state.marker, &state.sid)?;
+            if let Some(mut file) = pending {
+                Choice::confirm(&mut file, &state.sid)
+                    .context("Не удалось подтвердить отметку запоминания прав.")?;
+                ensure!(
+                    schtasks(&["/change", "/tn", &name, "/enable"])?
+                        .status
+                        .success(),
+                    "Не удалось активировать задание перехвата Windows."
+                );
+            }
             let _ = remove(state.tasks, Some(&name), false);
         } else if let Ok(tasks) = listed(&prefix) {
             let _ = remove(tasks, Some(&name), false);
@@ -760,15 +790,14 @@ mod system {
 
     /// Starts the task of this copy; Windows applies its rights without asking.
     pub fn run(config: &Path, kind: Kind) -> Result<()> {
-        let (_, name) = names(config, kind)?;
         if kind == Kind::Divert {
-            let state = Divert::inspect(config)?;
-            ensure!(
-                state.enabled && state.choice != Choice::Missing,
-                "Запоминание прав не подтверждено."
-            );
+            return Divert::inspect(config)?.run();
         }
-        let output = schtasks(&["/run", "/tn", &name])?;
+        start(&names(config, kind)?.1)
+    }
+
+    fn start(name: &str) -> Result<()> {
+        let output = schtasks(&["/run", "/tn", name])?;
         ensure!(
             output.status.success(),
             "Задание Windows не запустилось: {}",
@@ -812,6 +841,7 @@ mod tests {
             "S-1-5-21-1",
             "C:\\R&D <x>\\krot.exe",
             "--config \"C:\\Users\\Алиса\\a'b.json\" divert",
+            true,
         );
         assert!(xml.contains("<Command>C:\\R&amp;D &lt;x&gt;\\krot.exe</Command>"));
         assert!(xml.contains("&quot;C:\\Users\\Алиса\\a&apos;b.json&quot; divert"));
@@ -819,7 +849,9 @@ mod tests {
         assert!(!xml.contains("<Triggers>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
-        let logon = task_xml(Kind::Logon, "S-1-5-21-1", "C:\\krot.exe", "serve");
+        let pending = task_xml(Kind::Divert, "S-1-5-21-1", "krot.exe", "divert", false);
+        assert!(disabled(&pending));
+        let logon = task_xml(Kind::Logon, "S-1-5-21-1", "C:\\krot.exe", "serve", true);
         assert!(logon.contains("<LogonTrigger><Enabled>true</Enabled><UserId>S-1-5-21-1</UserId>"));
         assert!(logon.contains("<RunLevel>LeastPrivilege</RunLevel>"));
         assert!(!logon.contains("Delay"));
