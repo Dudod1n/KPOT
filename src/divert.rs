@@ -8,6 +8,8 @@ use std::{
 };
 
 use crate::apps::{DivertRule, path_key};
+#[cfg(any(windows, test))]
+use crate::journal::Level;
 
 pub mod link;
 #[cfg(any(windows, test))]
@@ -454,8 +456,8 @@ pub fn handle(
 /// only reports that it cannot connect.
 /// `linked` tells whether the helper reaches the background process.
 #[cfg(any(windows, test))]
-fn blocked_reason(rule: Option<&DivertRule>, linked: bool) -> &'static str {
-    match rule {
+fn blocked_reason(rule: Option<&DivertRule>, linked: bool) -> (Level, &'static str) {
+    let reason = match rule {
         // The helper gets no SOCKS port both for a stopped tunnel and for a running one whose
         // listening address it cannot connect to.
         Some(rule) if rule.proxy.is_none() => {
@@ -468,8 +470,17 @@ fn blocked_reason(rule: Option<&DivertRule>, linked: bool) -> &'static str {
         }
         Some(_) if !linked => "UDP заблокирован: нет связи с фоновым КРОТом",
         _ => "UDP заблокирован",
-    }
+    };
+    (Level::Warn, reason)
 }
+
+#[cfg(any(windows, test))]
+const QUIC_BLOCKED: (Level, &str) = (
+    Level::Warn,
+    "QUIC (UDP 443) заблокирован: браузер перейдёт на TCP",
+);
+#[cfg(any(windows, test))]
+const FRAGMENT_DROPPED: (Level, &str) = (Level::Warn, "Фрагментированная UDP-датаграмма отброшена");
 
 /// Tells each rule's UDP block once per state of the rules and of the link to the background
 /// process, not for every datagram: after either changes the block is told again.
@@ -981,10 +992,20 @@ mod tests {
             udp: true,
             ..running.clone()
         };
-        assert!(blocked_reason(Some(&stopped), true).contains("туннель не работает"));
-        assert!(blocked_reason(Some(&running), true).contains("«UDP через сервер»"));
-        assert!(blocked_reason(Some(&relayed), false).contains("нет связи"));
-        assert_eq!(blocked_reason(None, false), "UDP заблокирован");
+        for ((level, message), reason) in [
+            (blocked_reason(Some(&stopped), true), "туннель не работает"),
+            (blocked_reason(Some(&running), true), "«UDP через сервер»"),
+            (blocked_reason(Some(&relayed), false), "нет связи"),
+            (blocked_reason(None, false), "UDP заблокирован"),
+            (QUIC_BLOCKED, "QUIC (UDP 443) заблокирован"),
+            (
+                FRAGMENT_DROPPED,
+                "Фрагментированная UDP-датаграмма отброшена",
+            ),
+        ] {
+            assert_eq!(level, Level::Warn, "{message}");
+            assert!(message.contains(reason), "{message}");
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 use crate::{
     background::{Client, Snapshot},
     config::{Endpoint, Store, Tunnel, atomic_json},
+    journal::Level,
     ssh::PendingPrompt,
 };
 use eframe::egui::{self, Color32, Key, RichText, Stroke};
@@ -2439,7 +2440,7 @@ impl Desktop {
                                                 snapshot
                                                     .and_then(|s| s.runtimes.get(id))
                                                     .into_iter()
-                                                    .flat_map(|runtime| &runtime.logs),
+                                                    .flat_map(crate::ssh::Runtime::log_entries),
                                                 &pal,
                                             ),
                                             LogTarget::App(id) => log_rows(
@@ -2447,7 +2448,7 @@ impl Desktop {
                                                 snapshot
                                                     .and_then(|s| s.app_runtimes.get(id))
                                                     .into_iter()
-                                                    .flat_map(|runtime| &runtime.logs),
+                                                    .flat_map(crate::apps::AppRuntime::log_entries),
                                                 &pal,
                                             ),
                                         });
@@ -3645,7 +3646,7 @@ fn list_row(
     }
 }
 
-/// Words that mark a journal line, each in lower case and capitalised for a line start.
+/// Only for old journal lines without an explicit level.
 /// Negated success words are failures: «туннель не работает», «действие не выполнено».
 const LOG_WARN: [(&str, &str); 14] = [
     ("заблокирован", "Заблокирован"),
@@ -3671,38 +3672,46 @@ const LOG_OK: [(&str, &str); 5] = [
     ("работает", "Работает"),
 ];
 
-/// The mark of a journal line: a warning, a success or none; checked without allocating.
-fn log_tone(line: &str) -> Option<Tone> {
+fn legacy_log_level(line: &str) -> Level {
     let has = |words: &[(&str, &str)]| {
         words
             .iter()
             .any(|(lower, upper)| line.contains(lower) || line.contains(upper))
     };
     if has(&LOG_WARN) {
-        Some(Tone::Warn)
+        Level::Warn
     } else if has(&LOG_OK) {
-        Some(Tone::Ok)
+        Level::Success
     } else {
-        None
+        Level::Info
     }
 }
 
-fn log_rows<'a>(ui: &mut egui::Ui, lines: impl Iterator<Item = &'a String>, pal: &Pal) {
+fn log_rows<'a>(
+    ui: &mut egui::Ui,
+    lines: impl Iterator<Item = (&'a str, Option<Level>)>,
+    pal: &Pal,
+) {
     let mut lines = lines.peekable();
     if lines.peek().is_none() {
         ui.label(RichText::new("Журнал пока пуст.").color(pal.dim));
     }
-    for line in lines {
-        log_line(ui, line, pal);
+    for (line, level) in lines {
+        log_line(
+            ui,
+            line,
+            level.unwrap_or_else(|| legacy_log_level(line)),
+            pal,
+        );
     }
 }
 
 /// A journal line: monospace, with a coloured mark on success and warning lines.
-fn log_line(ui: &mut egui::Ui, line: &str, pal: &Pal) {
-    let mark = match log_tone(line) {
-        Some(Tone::Warn) => Some(pal.warn),
-        Some(_) => Some(pal.ok),
-        None => None,
+fn log_line(ui: &mut egui::Ui, line: &str, level: Level, pal: &Pal) {
+    let mark = match level {
+        Level::Warn | Level::Error => Some(pal.warn),
+        Level::Success => Some(pal.ok),
+        Level::Info => None,
     };
     let response = ui.add(
         egui::Label::new(
@@ -7178,7 +7187,47 @@ mod tests {
         assert_eq!(Desktop::app_group(&rule(true), "running"), Group::Live);
     }
     #[test]
-    fn journal_marks_negated_success_as_a_warning() {
+    fn journal_uses_the_reported_level_even_for_neutral_entries() {
+        let ctx = egui::Context::default();
+        configure(&ctx, "dark");
+        let mut app = Desktop::new(None, true);
+        app.initialized = true;
+        let mut state = serde_json::to_value(app_snapshot("running")).unwrap();
+        let lines = [
+            ("Туннель работает", AMBER),
+            ("Не удалось открыть порт", GREEN),
+            ("Ошибка.example", INK),
+            ("Вход выполнен", INK),
+            ("Действие не выполнено", AMBER),
+            ("Напрямую: туннель не работает", AMBER),
+        ];
+        for (runtime, id) in [("runtimes", "native-tunnel"), ("app_runtimes", "rule")] {
+            state[runtime][id]["logs"] = json!(lines.map(|(line, _)| line));
+            state[runtime][id]["log_levels"] =
+                json!(["warn", "success", "info", "info", "error", "warn"]);
+        }
+        app.snapshot = Some(serde_json::from_value(state).unwrap());
+        for target in [
+            LogTarget::Tunnel("native-tunnel".into()),
+            LogTarget::App("rule".into()),
+        ] {
+            app.dialog = Some(Dialog::Logs(target));
+            render(&mut app, &ctx, [900.0, 700.0]);
+            let output = render(&mut app, &ctx, [900.0, 700.0]);
+            for (line, expected) in lines {
+                let color = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == line => {
+                        Some(text.galley.job.sections[0].format.color)
+                    }
+                    _ => None,
+                });
+                assert_eq!(color, Some(expected), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_journal_marks_negated_success_as_a_warning() {
         for line in [
             "example.com:443 отклонено: туннель не работает",
             "example.com:443 напрямую: туннель не работает",
@@ -7189,16 +7238,16 @@ mod tests {
             "10:00:03 QUIC (UDP 443) заблокирован: браузер перейдёт на TCP",
             "10:00:04 Фрагментированная UDP-датаграмма отброшена",
         ] {
-            assert_eq!(log_tone(line), Some(Tone::Warn), "{line}");
+            assert_eq!(legacy_log_level(line), Level::Warn, "{line}");
         }
         for line in [
             "Слушаем 127.0.0.1:1080",
             "10:02:11 Туннель работает",
             "Помощник загружен",
         ] {
-            assert_eq!(log_tone(line), Some(Tone::Ok), "{line}");
+            assert_eq!(legacy_log_level(line), Level::Success, "{line}");
         }
-        assert_eq!(log_tone("10:02:11 Правило включено"), None);
+        assert_eq!(legacy_log_level("10:02:11 Правило включено"), Level::Info);
     }
     #[test]
     fn state_bar_keeps_every_sector_inside_for_a_very_long_list() {

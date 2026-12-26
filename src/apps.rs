@@ -11,6 +11,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Store, Tunnel, atomic_json};
+use crate::journal::Level;
 
 const MAX_APPS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RULES: usize = 256;
@@ -82,6 +83,18 @@ pub struct AppRuntime {
     pub sent: u64,
     pub received: u64,
     pub logs: Vec<String>,
+    /// Parallel to `logs`. Individual lines can come from an older helper.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub log_levels: Vec<Option<Level>>,
+}
+
+impl AppRuntime {
+    pub(crate) fn log_entries(&self) -> impl Iterator<Item = (&str, Option<Level>)> {
+        self.logs
+            .iter()
+            .enumerate()
+            .map(|(index, line)| (line.as_str(), self.log_levels.get(index).copied().flatten()))
+    }
 }
 
 /// One enabled rule as the elevated helper needs it.
@@ -119,6 +132,9 @@ pub struct DivertReport {
     pub stats: HashMap<String, DivertStats>,
     /// New journal lines as (rule, text).
     pub logs: Vec<(String, String)>,
+    /// Sent only after the background process advertised support in its rules reply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub log_levels: Vec<Level>,
     /// Set when the helper could not start and is about to exit.
     pub error: String,
     /// UDP per rule. Left out while empty, so that a report without UDP keeps the format
@@ -129,6 +145,21 @@ pub struct DivertReport {
     /// helper writes no file in the user's directory. Left out while empty, like `udp`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+impl DivertReport {
+    pub(crate) fn set_logs(&mut self, pending: &[(String, String, Level)], send_levels: bool) {
+        self.logs = pending
+            .iter()
+            .map(|(rule, line, _)| (rule.clone(), line.clone()))
+            .collect();
+        self.log_levels = if send_levels {
+            pending.iter().map(|(_, _, level)| *level).collect()
+        } else {
+            Vec::new()
+        };
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -644,16 +675,31 @@ mod tests {
     }
 
     #[test]
-    fn helper_reports_without_udp_keep_the_old_format() {
-        let report = DivertReport {
+    fn helper_reports_keep_string_pairs_and_send_levels_only_when_supported() {
+        let pending = vec![
+            ("rule".into(), "Туннель не работает".into(), Level::Warn),
+            ("other".into(), "через туннель".into(), Level::Info),
+        ];
+        let mut report = DivertReport {
             version: "0.6.0".into(),
             ..Default::default()
         };
+        report.set_logs(&pending, false);
         let encoded = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            encoded["logs"],
+            serde_json::json!([["rule", "Туннель не работает"], ["other", "через туннель"]])
+        );
         assert!(
-            encoded.get("udp").is_none() && encoded.get("events").is_none(),
+            encoded.get("udp").is_none()
+                && encoded.get("events").is_none()
+                && encoded.get("log_levels").is_none(),
             "older background processes reject the field"
         );
+        report.set_logs(&pending, true);
+        let current = serde_json::to_value(&report).unwrap();
+        assert_eq!(current["logs"], encoded["logs"]);
+        assert_eq!(current["log_levels"], serde_json::json!(["warn", "info"]));
         let mut with_udp = report.clone();
         with_udp.udp.insert("rule".into(), Default::default());
         let encoded = serde_json::to_value(&with_udp).unwrap();

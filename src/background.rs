@@ -27,9 +27,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(any(windows, test))]
+use crate::apps::DivertRule;
 use crate::{
     apps::{AppRule, AppRuntime, Apps, DivertReport, DivertStats, Interceptor},
     config::{Config, Store, Tunnel, atomic_json},
+    journal::Level,
     ssh::{Manager, PendingPrompt, Runtime},
 };
 
@@ -121,6 +124,7 @@ const DIVERT_STABLE: Duration = Duration::from_secs(60);
 const DIVERT_SILENT_ERROR: &str =
     "Помощник перехвата запускается, но не остаётся подключённым. Нажмите «Предоставить права…».";
 const MAX_APP_LOGS: usize = 200;
+const MAX_REPORT_LOGS: usize = 1000;
 
 /// The last word from the elevated helper and what it has reported so far.
 #[derive(Default)]
@@ -128,7 +132,7 @@ struct Divert {
     seen: Option<Instant>,
     stats: HashMap<String, DivertStats>,
     udp: HashMap<String, crate::divert::link::HelperUdpStats>,
-    logs: HashMap<String, Vec<String>>,
+    logs: HashMap<String, Vec<(String, Option<Level>)>>,
     error: String,
     /// Whether the journal last recorded the helper as attached.
     journaled: bool,
@@ -397,7 +401,16 @@ impl Client {
     }
 
     pub async fn request(&self, command: &str, payload: Value) -> Result<Value> {
-        timeout(REQUEST_TIMEOUT, self.request_inner(command, payload, None))
+        self.request_to(command, payload, None).await
+    }
+
+    async fn request_to(
+        &self,
+        command: &str,
+        payload: Value,
+        owner: Option<&Owner>,
+    ) -> Result<Value> {
+        timeout(REQUEST_TIMEOUT, self.request_inner(command, payload, owner))
             .await
             .context("Фоновый КРОТ не ответил вовремя.")?
     }
@@ -425,16 +438,20 @@ impl Client {
         Ok(self.exchange(command, payload, owner).await?.0)
     }
 
+    fn metadata(&self) -> Result<Metadata> {
+        match &self.endpoint {
+            Some(metadata) => Ok(metadata.clone()),
+            None => read_metadata(&Store::new(&self.path)?)?.context("Фоновый КРОТ не запущен."),
+        }
+    }
+
     async fn exchange(
         &self,
         command: &str,
         mut payload: Value,
         owner: Option<&Owner>,
     ) -> Result<(Value, BufReader<TcpStream>)> {
-        let metadata = match &self.endpoint {
-            Some(metadata) => metadata.clone(),
-            None => read_metadata(&Store::new(&self.path)?)?.context("Фоновый КРОТ не запущен.")?,
-        };
+        let metadata = self.metadata()?;
         ensure!(
             owner.is_none_or(|owner| owner.0 == metadata),
             "Предыдущий КРОТ уже сменился. Проверьте новый процесс и повторите выбор."
@@ -495,6 +512,51 @@ impl Client {
             }
             _ => bail!("Некорректный ответ фонового процесса."),
         }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct DivertSync {
+    owner: Option<Metadata>,
+    send_levels: bool,
+    pending: Vec<(String, String, Level)>,
+}
+
+#[cfg(any(windows, test))]
+impl DivertSync {
+    /// Keep one report in flight. Any overflow waits in the bounded producer queue.
+    pub(crate) fn collect_logs(&mut self, incoming: &mut Vec<(String, String, Level)>) {
+        let count = incoming.len().min(MAX_REPORT_LOGS - self.pending.len());
+        self.pending.extend(incoming.drain(..count));
+    }
+
+    /// One report per tick. The first reply from each owner supplies both the current
+    /// rules and the journal format. Only a valid rules reply acknowledges a batch.
+    pub(crate) async fn send(
+        &mut self,
+        client: &Client,
+        mut report: DivertReport,
+    ) -> Result<Option<Vec<DivertRule>>> {
+        let owner = Owner(client.metadata()?);
+        let known = self.owner.as_ref() == Some(&owner.0);
+        if known {
+            report.set_logs(&self.pending, self.send_levels);
+        }
+        let reply = client
+            .request_to("divert_sync", json!(report), Some(&owner))
+            .await?;
+        if reply["stop"].as_bool() == Some(true) {
+            return Ok(None);
+        }
+        let rules = serde_json::from_value(reply["rules"].clone())
+            .context("Некорректный ответ фонового процесса.")?;
+        if known {
+            self.pending.clear();
+        }
+        self.owner = Some(owner.0);
+        self.send_levels = reply["log_levels"].as_bool() == Some(true);
+        Ok(Some(rules))
     }
 }
 
@@ -692,6 +754,14 @@ impl Service {
                             .filter(|_| attached)
                             .cloned()
                             .unwrap_or_default();
+                        let (logs, log_levels) = owned
+                            .divert
+                            .logs
+                            .get(&rule.id)
+                            .into_iter()
+                            .flatten()
+                            .cloned()
+                            .unzip();
                         (
                             rule.id.clone(),
                             AppRuntime {
@@ -700,7 +770,8 @@ impl Service {
                                 total: stats.total,
                                 sent: stats.sent,
                                 received: stats.received,
-                                logs: owned.divert.logs.get(&rule.id).cloned().unwrap_or_default(),
+                                logs,
+                                log_levels,
                             },
                         )
                     })
@@ -939,8 +1010,12 @@ impl Service {
                 let report: DivertReport =
                     serde_json::from_value(payload).context("Некорректный отчёт перехвата.")?;
                 ensure!(
+                    report.log_levels.is_empty() || report.log_levels.len() == report.logs.len(),
+                    "Число уровней не совпадает с числом записей журнала."
+                );
+                ensure!(
                     report.error.chars().count() <= 400
-                        && report.logs.len() <= 1000
+                        && report.logs.len() <= MAX_REPORT_LOGS
                         && report.events.len() <= crate::journal::MAX_PANICS,
                     "Отчёт перехвата превышает допустимый размер."
                 );
@@ -966,10 +1041,13 @@ impl Service {
                 }
                 divert.stats = report.stats;
                 divert.udp = report.udp;
-                for (rule, line) in report.logs {
+                for (index, (rule, line)) in report.logs.into_iter().enumerate() {
                     if owned.apps.rules.iter().any(|saved| saved.id == rule) {
                         let lines = owned.divert.logs.entry(rule).or_default();
-                        lines.push(line.chars().take(200).collect());
+                        lines.push((
+                            line.chars().take(200).collect(),
+                            report.log_levels.get(index).copied(),
+                        ));
                         if lines.len() > MAX_APP_LOGS {
                             lines.drain(..lines.len() - MAX_APP_LOGS);
                         }
@@ -997,7 +1075,7 @@ impl Service {
                     &udp_up,
                     &owned.udp,
                 );
-                Ok(json!({"rules": rules}))
+                Ok(json!({"rules": rules, "log_levels": true}))
             }
             "app_start" | "app_stop" => {
                 let id = payload
@@ -1073,6 +1151,7 @@ impl Service {
             self.router.clone().serve(read, write).await;
             return Ok(());
         }
+        let is_snapshot = matches!(&request, Ok(Ok(request)) if request.command == "snapshot");
         let (response, shutdown) = match request {
             Ok(Ok(mut request)) => {
                 let shutdown = request.command == "shutdown" && request.payload.is_null();
@@ -1109,16 +1188,74 @@ impl Service {
         if shutdown {
             self.closed.cancelled().await;
         }
-        let mut encoded = serde_json::to_vec(&response)?;
-        if encoded.len() >= MAX_MESSAGE {
-            encoded = serde_json::to_vec(
-                &json!({"ok":false,"error":"Ответ превышает допустимый размер."}),
-            )?;
-        }
-        encoded.push(b'\n');
+        let encoded = encode_response(response, is_snapshot, MAX_MESSAGE)?;
         timeout(AUTH_TIMEOUT, reader.get_mut().write_all(&encoded)).await??;
         Ok(())
     }
+}
+
+fn encode_response(mut response: Value, is_snapshot: bool, limit: usize) -> Result<Vec<u8>> {
+    let mut encoded = serde_json::to_vec(&response)?;
+    if is_snapshot && encoded.len() >= limit {
+        // Include the JSON envelope and reserve the newline read_line counts.
+        trim_snapshot_logs(&mut response["value"], encoded.len() + 1 - limit)?;
+        encoded.clear();
+        serde_json::to_writer(&mut encoded, &response)?;
+    }
+    if encoded.len() >= limit {
+        encoded =
+            serde_json::to_vec(&json!({"ok":false,"error":"Ответ превышает допустимый размер."}))?;
+    }
+    encoded.push(b'\n');
+    Ok(encoded)
+}
+
+/// Remove the oldest pairs from the longest histories first. Work only on the outgoing
+/// snapshot and drain each array once, even when many rows have to go.
+fn trim_snapshot_logs(snapshot: &mut Value, mut excess: usize) -> Result<()> {
+    let mut journals = Vec::new();
+    let mut longest = 0;
+    for (field, runtimes) in snapshot.as_object_mut().into_iter().flatten() {
+        if !matches!(field.as_str(), "runtimes" | "app_runtimes") {
+            continue;
+        }
+        for (_, runtime) in runtimes.as_object_mut().into_iter().flatten() {
+            if let Some(len) = runtime["logs"].as_array().map(Vec::len) {
+                longest = longest.max(len);
+                journals.push((runtime, len, 0usize));
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    'rows: for keep in (0..longest).rev() {
+        for (runtime, len, dropped) in &mut journals {
+            if *len <= keep {
+                continue;
+            }
+            bytes.clear();
+            for field in ["logs", "log_levels"] {
+                if let Some(item) = runtime[field].get(*dropped) {
+                    serde_json::to_writer(&mut bytes, item)?;
+                    if keep > 0 {
+                        bytes.push(b',');
+                    }
+                }
+            }
+            *dropped += 1;
+            excess = excess.saturating_sub(bytes.len());
+            if excess == 0 {
+                break 'rows;
+            }
+        }
+    }
+    for (runtime, _, dropped) in journals {
+        for field in ["logs", "log_levels"] {
+            if let Some(rows) = runtime.get_mut(field).and_then(Value::as_array_mut) {
+                rows.drain(..dropped.min(rows.len()));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn link_journal_timer(interval: Duration) -> tokio::time::Interval {
@@ -1293,6 +1430,245 @@ pub async fn serve(store: Store) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_regression_many_reconnecting_tunnels_still_fit_the_reply() {
+        let mut snapshot = Snapshot::default();
+        let mut runtime = Runtime::default();
+        for _ in 0..150 {
+            runtime.logs.push_back(
+                "00:00:00  Конечный SSH-сервер: production-01.gateway.example.org:22".into(),
+            );
+            runtime.logs.push_back(
+                "00:00:00  SSH-соединение прервано или узел недоступен. Повтор через 1 с.".into(),
+            );
+        }
+        for id in 0..256 {
+            snapshot
+                .runtimes
+                .insert(format!("{id:032x}"), runtime.clone());
+        }
+        assert!(
+            serde_json::to_vec(&json!({"ok": true, "value": snapshot}))
+                .unwrap()
+                .len()
+                < MAX_MESSAGE
+        );
+        for runtime in snapshot.runtimes.values_mut() {
+            runtime
+                .log_levels
+                .extend([Level::Info, Level::Warn].repeat(150));
+        }
+        let response = json!({"ok": true, "value": snapshot});
+        assert!(serde_json::to_vec(&response).unwrap().len() >= MAX_MESSAGE);
+        let encoded = encode_response(response, true, MAX_MESSAGE).unwrap();
+        assert!(encoded.len() <= MAX_MESSAGE && encoded.last() == Some(&b'\n'));
+        let mut reply: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(reply["ok"], true);
+        let received: Snapshot = serde_json::from_value(reply["value"].take()).unwrap();
+        assert_eq!(received.runtimes.len(), 256);
+        for (id, runtime) in received.runtimes {
+            let original = &snapshot.runtimes[&id];
+            assert_eq!(original.logs.len(), 300);
+            assert_eq!(runtime.logs.len(), runtime.log_levels.len());
+            assert!(!runtime.logs.is_empty());
+            assert!(
+                original
+                    .log_entries()
+                    .skip(300 - runtime.logs.len())
+                    .eq(runtime.log_entries())
+            );
+        }
+    }
+
+    #[test]
+    fn log_regression_snapshot_limit_includes_envelope_and_newline() {
+        let mut response = json!({"ok": true, "value": {
+            "runtimes": {"t": {"logs": ["last"], "log_levels": ["warn"]}},
+            "app_runtimes": {"r": {
+                "logs": ["старое\n\"сообщение\"", "new", "latest"],
+                "log_levels": [null, "warn", "info"],
+                "total": 42
+            }}
+        }});
+        let mut original = serde_json::to_vec(&response).unwrap();
+        let limit = original.len();
+        original.push(b'\n');
+        assert_eq!(
+            encode_response(response.clone(), true, limit + 1).unwrap(),
+            original
+        );
+        let encoded = encode_response(response.clone(), true, limit).unwrap();
+        response["value"]["app_runtimes"]["r"]["logs"] = json!(["new", "latest"]);
+        response["value"]["app_runtimes"]["r"]["log_levels"] = json!(["warn", "info"]);
+        assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap(), response);
+    }
+
+    fn replace_background(store: &Store, listener: &TcpListener) {
+        let metadata = Metadata {
+            port: listener.local_addr().unwrap().port(),
+            token: hex::encode(rand::random::<[u8; 32]>()),
+        };
+        atomic_json(&store.sidecar(".background.json"), &metadata, Some(4096)).unwrap();
+    }
+
+    /// Answer exactly one authenticated request per tick, including after a takeover.
+    async fn helper_tick(
+        listener: &TcpListener,
+        client: &Client,
+        sync: &mut DivertSync,
+        report: DivertReport,
+        reply: Value,
+    ) -> (Result<Option<Vec<DivertRule>>>, Value) {
+        let metadata = client.metadata().unwrap();
+        let serve = async {
+            let mut reader = BufReader::new(listener.accept().await.unwrap().0);
+            let challenge: Challenge =
+                serde_json::from_slice(&read_line(&mut reader, 4096).await.unwrap()).unwrap();
+            let tag = hex::encode(
+                proof(&metadata.token, &challenge.nonce)
+                    .finalize()
+                    .into_bytes(),
+            );
+            reader
+                .get_mut()
+                .write_all(format!("{}\n", json!({"proof": tag})).as_bytes())
+                .await
+                .unwrap();
+            let request: Request =
+                serde_json::from_slice(&read_line(&mut reader, MAX_MESSAGE).await.unwrap())
+                    .unwrap();
+            assert!(request.token == metadata.token);
+            assert_eq!(request.command, "divert_sync");
+            reader
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            request.payload
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(sync.send(client, report), serve)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn log_regression_pending_lines_follow_the_current_background_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().join("config.json")).unwrap();
+        let client = Client::new(&store);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut sync = DivertSync::default();
+        // Even a reused port belongs to another instance when the token changes.
+        for supports in [true, false, true] {
+            replace_background(&store, &listener);
+            let mut reply = json!({"ok": true, "value": {"rules": []}});
+            if supports {
+                reply["value"]["log_levels"] = json!(true);
+            }
+            let mut incoming = vec![("rule".into(), "Ошибка.example".into(), Level::Info)];
+            sync.collect_logs(&mut incoming);
+            let mut report = DivertReport {
+                version: env!("CARGO_PKG_VERSION").into(),
+                events: vec!["event".into()],
+                ..Default::default()
+            };
+            let (result, first) =
+                helper_tick(&listener, &client, &mut sync, report.clone(), reply.clone()).await;
+            assert_eq!(result.unwrap(), Some(vec![]));
+            assert_eq!(first["events"], json!(["event"]));
+            assert_eq!(first["logs"], json!([]));
+            assert!(first.get("log_levels").is_none());
+            report.events.clear();
+            let (result, next) = helper_tick(&listener, &client, &mut sync, report, reply).await;
+            assert_eq!(result.unwrap(), Some(vec![]));
+            assert!(next.get("events").is_none());
+            assert_eq!(next["logs"], json!([["rule", "Ошибка.example"]]));
+            if supports {
+                assert_eq!(next["log_levels"], json!(["info"]));
+            } else {
+                assert!(
+                    next.get("log_levels").is_none(),
+                    "old process rejects unknown fields"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn log_regression_takeover_after_two_failed_reports_keeps_rules_and_batches() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().join("config.json")).unwrap();
+        let client = Client::new(&store);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut sync = DivertSync::default();
+        replace_background(&store, &listener);
+        let report = DivertReport {
+            version: env!("CARGO_PKG_VERSION").into(),
+            ..Default::default()
+        };
+        let mut reply = json!({"ok": true, "value": {"rules": [], "log_levels": true}});
+        let (initial, _) =
+            helper_tick(&listener, &client, &mut sync, report.clone(), reply.clone()).await;
+        assert_eq!(initial.unwrap(), Some(vec![]));
+
+        let mut incoming = Vec::new();
+        for (start, failure) in [
+            (0usize, json!({"ok": false, "error": "failed"})),
+            (500, json!({"ok": true, "value": {"rules": [null]}})),
+        ] {
+            incoming.extend((start..start + 500).map(|i| ("r".into(), i.to_string(), Level::Warn)));
+            sync.collect_logs(&mut incoming);
+            let (result, sent) =
+                helper_tick(&listener, &client, &mut sync, report.clone(), failure).await;
+            assert!(result.is_err());
+            assert_eq!(sent["logs"].as_array().unwrap().len(), start + 500);
+        }
+
+        replace_background(&store, &listener);
+        incoming.push(("r".into(), "1000".into(), Level::Info));
+        sync.collect_logs(&mut incoming);
+        assert_eq!(incoming.len(), 1, "a full batch leaves overflow queued");
+        let rules = json!([{"id":"r","path":"app.exe","children":false,"direct":false,
+            "proxy":null,"udp":false,"quic":false}]);
+        reply["value"]["rules"] = rules.clone();
+        let mut takeover = report.clone();
+        takeover.stats.insert(
+            "r".into(),
+            DivertStats {
+                total: 17,
+                ..Default::default()
+            },
+        );
+        takeover.events.push("event".into());
+        let (result, sent) =
+            helper_tick(&listener, &client, &mut sync, takeover, reply.clone()).await;
+        assert_eq!(json!(result.unwrap().unwrap()), rules);
+        assert_eq!(sent["logs"], json!([]));
+        assert_eq!(sent["stats"]["r"]["total"], 17);
+        assert_eq!(sent["events"], json!(["event"]));
+
+        for (start, count) in [(0usize, 1000usize), (1000, 1), (1001, 0)] {
+            sync.collect_logs(&mut incoming);
+            let (result, sent) =
+                helper_tick(&listener, &client, &mut sync, report.clone(), reply.clone()).await;
+            assert_eq!(json!(result.unwrap().unwrap()), rules);
+            assert_eq!(sent["logs"].as_array().unwrap().len(), count);
+            for offset in 0..count {
+                let index = start + offset;
+                assert_eq!(sent["logs"][offset], json!(["r", index.to_string()]));
+                assert_eq!(
+                    sent["log_levels"][offset],
+                    if index == 1000 { "info" } else { "warn" }
+                );
+            }
+        }
+        let stop = json!({"ok":true, "value":{"rules":[],"stop":true}});
+        let (result, _) = helper_tick(&listener, &client, &mut sync, report, stop).await;
+        assert_eq!(result.unwrap(), None);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn link_journal_waits_one_minute_between_samples() {
@@ -1748,6 +2124,7 @@ mod startup_tests {
             "events": ["Паника: panicked at src/x.rs:1:1: boom"],
         });
         let reply = service.execute("divert_sync", report).await.unwrap();
+        assert_eq!(reply["log_levels"], true);
         // The tunnel is not running, so the application is cut off rather than proxied.
         assert_eq!(
             reply["rules"],
@@ -1761,6 +2138,33 @@ mod startup_tests {
         assert_eq!(runtime.state, "blocked");
         assert_eq!((runtime.connections, runtime.total), (2, 9));
         assert_eq!(runtime.logs, ["10:00:00 10.0.0.1:443 через туннель"]);
+        assert_eq!(runtime.log_levels, [None]);
+
+        // A helper with levels can take over without losing old lines or shifting levels
+        // when a rule is removed between reports.
+        let report = json!({
+            "version": version,
+            "logs": [["rule", "работает"], ["gone", "x"], ["rule", "не выполнено"]],
+            "log_levels": ["info", "success", "warn"],
+        });
+        service.execute("divert_sync", report).await.unwrap();
+        let state = snapshot(&service).await;
+        let runtime = &state.app_runtimes["rule"];
+        assert_eq!(
+            runtime.logs,
+            [
+                "10:00:00 10.0.0.1:443 через туннель",
+                "работает",
+                "не выполнено"
+            ]
+        );
+        assert_eq!(
+            runtime.log_levels,
+            [None, Some(Level::Info), Some(Level::Warn)]
+        );
+        let invalid =
+            json!({"version": version, "logs": [["rule", "x"]], "log_levels": ["warn", "info"]});
+        assert!(service.execute("divert_sync", invalid).await.is_err());
         // The report recorded the attach; the journal records the next change only.
         assert!(service.owned.lock().await.divert.journaled);
         assert!(!service.owned.lock().await.divert.journal_presence());
