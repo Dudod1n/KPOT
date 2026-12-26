@@ -193,7 +193,7 @@ fn listed_names(output: &str) -> Vec<String> {
 }
 
 #[cfg(windows)]
-pub(crate) use system::remembered_divert;
+pub(crate) use system::{confirmation_sid, remembered_divert};
 #[cfg(windows)]
 pub use system::{
     copies, elevated, elevation_status, register, register_after_consent, registered, remembering,
@@ -600,6 +600,17 @@ mod system {
         }
     }
 
+    /// Direct consent needs no scheduler scan here. The elevated helper checks
+    /// the task principals before registration, including for a legacy marker.
+    pub(crate) fn confirmation_sid(config: &Path) -> Option<String> {
+        let marker = crate::config::Store::new(config)
+            .ok()?
+            .sidecar(".elevation-on");
+        let sid = user_sid().ok()?;
+        let choice = Choice::read(&marker, &sid).ok()?;
+        (choice != Choice::Missing).then_some(sid)
+    }
+
     pub(crate) fn remembered_divert(config: &Path) -> Option<Divert> {
         // Do not start schtasks on each background retry when there is no choice.
         if !crate::config::Store::new(config)
@@ -752,7 +763,7 @@ mod system {
                     .reservation
                     .as_mut()
                     .context("Не открыта отметка запоминания прав.")?;
-                Choice::confirm(file, &state.sid)
+                Choice::confirm(file)
                     .context("Не удалось подтвердить отметку запоминания прав.")?;
                 ensure!(
                     schtasks(&["/change", "/tn", &name, "/enable"])?
@@ -843,6 +854,32 @@ mod system {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_consent_only_passes_a_readable_choice_for_the_current_token() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::config::Store::new(directory.path().join("config.json")).unwrap();
+        let marker = store.sidecar(".elevation-on");
+        let sid = user_sid().unwrap();
+        assert!(confirmation_sid(&store.path).is_none());
+        for contents in ["bad data", "R S-1-5-21-1", "P S-1-5-21-1"] {
+            std::fs::write(&marker, contents).unwrap();
+            assert!(confirmation_sid(&store.path).is_none());
+        }
+        // There is no task here. Only the helper checks it on this launch path.
+        for contents in [format!("P {sid}"), format!("R {sid}"), String::new()] {
+            std::fs::write(&marker, contents).unwrap();
+            assert!(confirmation_sid(&store.path).as_ref() == Some(&sid));
+            let _reader = std::fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&marker)
+                .unwrap();
+            assert!(confirmation_sid(&store.path).is_none());
+        }
+    }
 
     #[test]
     fn task_names_separate_configurations_kinds_and_copies() {

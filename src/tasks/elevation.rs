@@ -54,17 +54,17 @@ impl Choice {
             "Отметка запоминания прав другой учётной записи Windows или повреждена."
         );
         match state {
-            "pending" => Ok(Self::Pending),
-            "registered" => Ok(Self::Registered),
+            "P" => Ok(Self::Pending),
+            "R" => Ok(Self::Registered),
             _ => anyhow::bail!("Не удалось определить состояние запоминания прав."),
         }
     }
 
     pub(super) fn create(path: &Path, sid: &str, has_task: bool) -> Result<Self> {
         let (choice, state) = if has_task {
-            (Self::Registered, "registered")
+            (Self::Registered, "R")
         } else {
-            (Self::Pending, "pending")
+            (Self::Pending, "P")
         };
         Self::publish(path, |file| write!(file, "{state} {sid}"))?;
         Ok(choice)
@@ -115,9 +115,10 @@ impl Choice {
         .context("Не удалось проверить отметку запоминания прав перед регистрацией.")
     }
 
-    pub(super) fn confirm(file: &mut File, sid: &str) -> Result<()> {
+    pub(super) fn confirm(file: &mut File) -> Result<()> {
+        // Change only the state byte. A short write cannot damage the verified SID.
         file.rewind()?;
-        write!(file, "registered {sid}")?;
+        file.write_all(b"R")?;
         file.sync_all()?;
         Ok(())
     }
@@ -206,13 +207,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("config.json.elevation-on");
         let result = Choice::publish(&marker, |file| {
-            file.write_all(b"pending ")?;
+            file.write_all(b"P ")?;
             Err(ErrorKind::StorageFull.into())
         });
         assert!(result.is_err());
         assert!(fs::read_dir(directory.path()).unwrap().next().is_none());
         Choice::create(&marker, "S-1-5-21-1", false).unwrap();
-        assert_eq!(fs::read(&marker).unwrap(), b"pending S-1-5-21-1");
+        assert_eq!(fs::read(&marker).unwrap(), b"P S-1-5-21-1");
     }
 
     #[test]
@@ -238,8 +239,10 @@ mod tests {
             .for_confirmation(&marker, sid)
             .unwrap()
             .unwrap();
-        Choice::confirm(&mut file, sid).unwrap();
+        Choice::confirm(&mut file).unwrap();
+        assert_eq!(file.stream_position().unwrap(), 1);
         drop(file);
+        assert_eq!(fs::read(&marker).unwrap(), b"R S-1-5-21-1");
         assert_eq!(read().unwrap(), Choice::Registered);
         assert!(read().unwrap().check(false).is_err());
         read().unwrap().check(true).unwrap();
@@ -259,10 +262,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("config.json.elevation-on");
         let sid = "S-1-5-21-1";
-        for contents in ["", "registered S-1-5-21-1"] {
+        for contents in ["", "R S-1-5-21-1"] {
             fs::write(&marker, contents).unwrap();
             let choice = Choice::read(&marker, sid).unwrap();
-            fs::write(&marker, "registered S-1-5-21-2").unwrap();
+            fs::write(&marker, "R S-1-5-21-2").unwrap();
             assert!(choice.for_confirmation(&marker, sid).is_err());
             fs::write(&marker, contents).unwrap();
             let mut held = choice.for_confirmation(&marker, sid).unwrap().unwrap();

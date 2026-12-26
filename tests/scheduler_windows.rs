@@ -1135,7 +1135,7 @@ fn elevation_retries_after_a_reader_denied_writing_or_deleting_the_marker() {
     };
 
     let sid = tasks::user_sid().unwrap();
-    let pending = format!("pending {sid}");
+    let pending = format!("P {sid}");
     fs::write(&marker, &pending).unwrap();
     let reader = locked();
     assert!(!elevation("enable").0);
@@ -1153,7 +1153,7 @@ fn elevation_retries_after_a_reader_denied_writing_or_deleting_the_marker() {
     };
     let original = definition();
     let choice = fs::read(&marker).unwrap();
-    assert!(choice == format!("registered {sid}").as_bytes());
+    assert!(choice == format!("R {sid}").as_bytes());
     let rejected = || {
         assert!(!elevation("disable").0);
         assert!(fs::read(&marker).unwrap() == choice);
@@ -1196,6 +1196,10 @@ fn elevation_requires_a_readable_choice_and_a_confirmed_task_after_consent() {
 
     // An empty legacy marker alone gives no proof of ownership.
     fs::write(&marker, b"").unwrap();
+    let sid = tasks::user_sid().unwrap();
+    confirm_as_admin(env!("CARGO_BIN_EXE_krot-cli").as_ref(), &config, &sid);
+    assert!(listed(&divert).is_empty());
+    assert!(fs::read(&marker).unwrap().is_empty());
     for action in ["status", "disable", "enable"] {
         reject(elevation(action));
         assert!(fs::read(&marker).unwrap().is_empty());
@@ -1203,8 +1207,7 @@ fn elevation_requires_a_readable_choice_and_a_confirmed_task_after_consent() {
     }
 
     // The first confirmation with the requesting account's own token creates Divert.
-    let sid = tasks::user_sid().unwrap();
-    fs::write(&marker, format!("pending {sid}")).unwrap();
+    fs::write(&marker, format!("P {sid}")).unwrap();
     confirm_as_admin(env!("CARGO_BIN_EXE_krot-cli").as_ref(), &config, "S-1-5-18");
     assert!(listed(&divert).is_empty());
     confirm_as_admin(env!("CARGO_BIN_EXE_krot-cli").as_ref(), &config, &sid);
