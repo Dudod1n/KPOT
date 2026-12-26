@@ -193,7 +193,7 @@ fn listed_names(output: &str) -> Vec<String> {
 }
 
 #[cfg(windows)]
-pub(crate) use system::{confirmation_sid, remembered_divert};
+pub(crate) use system::confirmation_sid;
 #[cfg(windows)]
 pub use system::{
     copies, elevated, elevation_status, register, register_after_consent, registered, remembering,
@@ -463,13 +463,14 @@ mod system {
         ElevatedEnable,
     }
 
-    pub(crate) struct Divert {
-        pub(crate) sid: String,
+    struct Divert {
+        sid: String,
         marker: PathBuf,
         choice: Choice,
         reservation: Option<std::fs::File>,
         tasks: Vec<String>,
         active: Option<String>,
+        other_copy: bool,
     }
 
     impl Divert {
@@ -500,6 +501,7 @@ mod system {
             let (prefix, name) = names(config, Kind::Divert)?;
             let tasks = listed(&prefix)?;
             let mut enabled = false;
+            let mut other_copy = false;
             for task in &tasks {
                 let output = schtasks(&["/query", "/tn", task, "/xml"])?;
                 ensure!(
@@ -514,6 +516,8 @@ mod system {
                 if task.eq_ignore_ascii_case(&name) {
                     enabled =
                         !disabled(&xml) && xml.contains("<RunLevel>HighestAvailable</RunLevel>");
+                } else {
+                    other_copy = true;
                 }
             }
             let explicit = matches!(registration, Some(Registration::ElevatedEnable));
@@ -534,10 +538,11 @@ mod system {
                 reservation,
                 tasks,
                 active: enabled.then_some(name),
+                other_copy,
             })
         }
 
-        pub(crate) fn run(&self) -> Result<()> {
+        fn run(&self) -> Result<()> {
             ensure!(
                 matches!(self.choice, Choice::Registered | Choice::Legacy),
                 "Запоминание прав не подтверждено."
@@ -552,6 +557,8 @@ mod system {
         fn status(&self) -> &'static str {
             if self.active.is_some() && matches!(self.choice, Choice::Registered | Choice::Legacy) {
                 "включён."
+            } else if self.choice != Choice::Missing && self.other_copy {
+                "права для этой копии запомнятся при следующем подтверждении запроса Windows («Предоставить права…»). Задание планировщика прежней копии осталось. Если оно включено, оно может запускать прежнюю копию."
             } else if self.choice != Choice::Missing {
                 "права запомнятся при следующем подтверждении запроса Windows («Предоставить права…»)."
             } else if !self.tasks.is_empty() {
@@ -611,21 +618,8 @@ mod system {
         (choice != Choice::Missing).then_some(sid)
     }
 
-    pub(crate) fn remembered_divert(config: &Path) -> Option<Divert> {
-        // Do not start schtasks on each background retry when there is no choice.
-        if !crate::config::Store::new(config)
-            .ok()?
-            .sidecar(".elevation-on")
-            .exists()
-        {
-            return None;
-        }
-        let state = Divert::inspect(config).ok()?;
-        (state.choice != Choice::Missing).then_some(state)
-    }
-
     pub fn remembering(config: &Path) -> bool {
-        remembered_divert(config).is_some()
+        Divert::inspect(config).is_ok_and(|state| state.choice != Choice::Missing)
     }
 
     fn task_names(config: &Path, kind: Kind) -> Result<Vec<String>> {
@@ -835,6 +829,13 @@ mod system {
     /// Starts the task of this copy; Windows applies its rights without asking.
     pub fn run(config: &Path, kind: Kind) -> Result<()> {
         if kind == Kind::Divert {
+            // Do not start schtasks on each background retry when there is no choice.
+            ensure!(
+                crate::config::Store::new(config)?
+                    .sidecar(".elevation-on")
+                    .try_exists()?,
+                "Запоминание прав не подтверждено."
+            );
             return Divert::inspect(config)?.run();
         }
         start(&names(config, kind)?.1)

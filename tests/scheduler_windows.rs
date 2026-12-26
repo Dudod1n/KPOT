@@ -1221,6 +1221,7 @@ fn elevation_requires_a_readable_choice_and_a_confirmed_task_after_consent() {
     fs::copy(env!("CARGO_BIN_EXE_krot-cli"), &moved).unwrap();
     let (ok, printed) = krot(&moved, &config, &["elevation", "status"], &[]);
     assert!(ok && printed.contains("следующем подтверждении") && !printed.contains("disable"));
+    assert!(printed.contains("Задание планировщика прежней копии осталось"));
     assert!(
         schtasks(&["/change", "/tn", &names[0], "/disable"])
             .status
@@ -1228,6 +1229,7 @@ fn elevation_requires_a_readable_choice_and_a_confirmed_task_after_consent() {
     );
     let (ok, printed) = elevation("status");
     assert!(ok && printed.contains("следующем подтверждении") && !printed.contains("disable"));
+    assert!(!printed.contains("прежней копии"));
     assert!(
         schtasks(&["/change", "/tn", &names[0], "/enable"])
             .status
