@@ -1221,6 +1221,7 @@ fn elevation_requires_a_readable_choice_and_a_confirmed_task_after_consent() {
     fs::copy(env!("CARGO_BIN_EXE_krot-cli"), &moved).unwrap();
     let (ok, printed) = krot(&moved, &config, &["elevation", "status"], &[]);
     assert!(ok && printed.contains("следующем подтверждении") && !printed.contains("disable"));
+    assert!(printed.contains("той же учётной записью"));
     assert!(printed.contains("Задание планировщика прежней копии осталось"));
     assert!(
         schtasks(&["/change", "/tn", &names[0], "/disable"])
@@ -1307,6 +1308,7 @@ fn a_standard_user_cannot_take_over_or_clear_the_administrators_elevation_choice
     let marker = Store::new(config).unwrap().sidecar(".elevation-on");
     let (ok, printed) = workspace.krot(&["elevation", "enable"]);
     assert!(ok && printed.contains("следующем подтверждении"));
+    assert!(printed.contains("той же учётной записью"));
     let pending = fs::read(&marker).unwrap();
     confirm_as_admin(program, config, &user.sid);
     assert!(listed(&prefix(config, "divert")).is_empty());
