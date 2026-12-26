@@ -50,7 +50,7 @@ use super::{
 };
 use crate::{
     apps::{DivertReport, DivertRule, DivertStats},
-    background::Client,
+    background::{Client, DivertSync},
     config::Store,
     journal::Level,
     proxy::{Counters, Destination},
@@ -974,8 +974,7 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
     }
     let mut failures = 0;
     let mut pending = Vec::new();
-    // Older processes reject unknown fields. No rule is active before the first reply.
-    let mut send_levels = false;
+    let mut sync = DivertSync::default();
     // A stopped КРОТ is noticed within seconds, so an update never waits long for the helper.
     while failures < 3 {
         pending.append(&mut shared.logs.lock().unwrap());
@@ -1001,15 +1000,14 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
                 )
             })
             .collect();
-        let mut report = DivertReport {
+        let report = DivertReport {
             version: env!("CARGO_PKG_VERSION").into(),
             stats,
             udp: shared.link.stats(),
             events: events.clone(),
             ..Default::default()
         };
-        report.set_logs(&pending, send_levels);
-        let reply = client.request("divert_sync", json!(report)).await.ok();
+        let reply = sync.send(&client, report, &pending).await.ok();
         // Another version of КРОТ took over: its own helper has to be started instead.
         if reply
             .as_ref()
@@ -1018,13 +1016,10 @@ async fn serve(client: Client, scope: Scope) -> Result<()> {
             break;
         }
         let rules = reply
-            .as_ref()
             .and_then(|reply| reply.get("rules").cloned())
             .and_then(|rules| serde_json::from_value::<Vec<DivertRule>>(rules).ok());
         match rules {
             Some(rules) => {
-                send_levels =
-                    reply.is_some_and(|reply| reply["log_levels"].as_bool() == Some(true));
                 failures = 0;
                 pending.clear();
                 events.clear();
